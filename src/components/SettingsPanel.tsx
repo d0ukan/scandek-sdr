@@ -175,7 +175,7 @@ export function SettingsPanel(p: Props) {
                 ))}
               </tbody>
             </table>
-            <p className="hint">sdr-play · RTL-SDR alıcı ve dijital ses çözücü (dsd-neo).</p>
+            <p className="hint">ScanDeck SDR · RTL-SDR alıcı ve dijital ses çözücü (dsd-neo).</p>
           </Section>
         )}
       </div>

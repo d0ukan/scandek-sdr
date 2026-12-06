@@ -1,4 +1,4 @@
-# sdr-play
+# ScanDeck SDR
 
 RTL-SDR ile çalışan, telsiz gibi kullanılan bir masaüstü alıcı. Analog yayınları dinler, dijital telsiz yayınlarını (DMR, P25, NXDN, D-Star, YSF, dPMR, M17) çözer, bandı tarar ve her çağrıyı kayda geçirir.
 
