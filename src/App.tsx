@@ -101,7 +101,8 @@ export default function App() {
   const [bandId, setBandId] = usePersistent("scanBand", "uhf");
   const [customRange, setCustomRange] = usePersistent("scanCustomRange", { start: 433, end: 434 });
   const [lockouts, setLockoutsState] = usePersistent<number[]>("lockouts", []);
-  const [scanThreshold, setScanThreshold] = usePersistent("scanThresholdDb", 10);
+  const [storedThreshold, setScanThreshold] = usePersistent("scanThresholdDb", 10);
+  const scanThreshold = Math.max(6, storedThreshold);
   const [undecoded, setUndecoded] = usePersistent<ipc.Undecoded>("scanUndecoded", "skip");
   const [recordCalls, setRecordCalls] = usePersistent("recordCalls", true);
   const [maxHoldS, setMaxHoldS] = usePersistent("scanMaxHoldS", 60);

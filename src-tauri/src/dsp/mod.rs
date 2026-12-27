@@ -4,6 +4,7 @@ pub mod agc;
 pub mod demod;
 pub mod filter;
 pub mod nco;
+pub mod noise;
 pub mod spectrum;
 
 pub use rustfft::num_complex::Complex32;

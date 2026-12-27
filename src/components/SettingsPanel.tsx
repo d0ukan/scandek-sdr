@@ -111,7 +111,7 @@ export function SettingsPanel(p: Props) {
             <Row label="Eşik">
               <input
                 type="range"
-                min={4}
+                min={6}
                 max={30}
                 step={1}
                 value={p.scanThreshold}

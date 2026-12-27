@@ -185,8 +185,22 @@ pub fn detect(
                 && l - floor > h.above_floor_db
         })
     });
+    drop_splatter(&mut hits);
     hits.sort_by(|a, b| b.above_floor_db.partial_cmp(&a.above_floor_db).unwrap());
     (floor, hits)
+}
+
+/// Removes what a strong signal only seems to add elsewhere: its shoulders on nearby
+/// channels, and receiver spurs far below it anywhere in the hop.
+fn drop_splatter(hits: &mut Vec<Hit>) {
+    let all = hits.clone();
+    hits.retain(|h| {
+        !all.iter().any(|s| {
+            let stronger = s.above_floor_db - h.above_floor_db;
+            let near = s.freq_hz.abs_diff(h.freq_hz) <= 30_000;
+            stronger >= 35.0 || (near && stronger >= 12.0)
+        })
+    });
 }
 
 /// Level of one channel above the hop's noise floor, dB (`None` if outside the hop).
@@ -392,6 +406,23 @@ mod tests {
 
         let (_, hits) = detect(&bins, center, rate, &c, 8_000.0, |f| f == 433_500_000);
         assert!(hits.is_empty(), "locked out: {hits:?}");
+    }
+
+    #[test]
+    fn strong_signal_hides_its_own_splatter() {
+        let h = |freq_hz, above_floor_db| Hit {
+            freq_hz,
+            above_floor_db,
+        };
+        let mut hits = vec![
+            h(145_500_000, 46.8),
+            h(145_525_000, 32.2),
+            h(145_275_000, 10.7),
+            h(145_725_000, 21.2),
+        ];
+        drop_splatter(&mut hits);
+        let left: Vec<u32> = hits.iter().map(|h| h.freq_hz).collect();
+        assert_eq!(left, [145_500_000, 145_725_000]);
     }
 
     #[test]

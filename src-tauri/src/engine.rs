@@ -203,6 +203,10 @@ const SCAN_DIGITAL_GRACE: Duration = Duration::from_secs(4);
 const SCAN_UNDECODED_SKIP: Duration = Duration::from_secs(300);
 /// "Skip for this session" (until the scan is restarted).
 const SCAN_SESSION_SKIP: Duration = Duration::from_secs(24 * 3600);
+/// FM: a held channel that gives nothing but hiss for this long is skipped...
+const SCAN_NOISE_GRACE: Duration = Duration::from_millis(1000);
+/// ...until its signal gets this much stronger, dB.
+const SCAN_NOISE_RISE_DB: f32 = 6.0;
 /// Digital mode: narrower than this is a plain carrier, not a digital signal.
 const SCAN_MIN_DIGITAL_WIDTH_HZ: f64 = 2_500.0;
 /// Digital + FM: analog audio starts only after the squelch has been open this
@@ -225,6 +229,10 @@ enum ScanPhase {
         quiet_since: Option<Instant>,
         measured: u32,
         started: Instant,
+        /// Level when the hold began, dB above the noise floor.
+        level: f32,
+        /// Something other than noise was heard.
+        heard: bool,
         /// Decoder activity counter when the hold began (digital mode only).
         act0: Option<u64>,
     },
@@ -240,6 +248,9 @@ struct Scanner {
     skip_until: HashMap<u32, Instant>,
     /// How often in a row each channel ran into the hold limit.
     overstays: HashMap<u32, u32>,
+    /// Level of skipped channels that carried only noise. They are checked again early
+    /// when something clearly stronger shows up there.
+    noise_only: HashMap<u32, f32>,
 }
 
 /// One display frame: spectrum plus the current channel state.
@@ -428,6 +439,9 @@ fn run(
     let mut last_digital = Instant::now() - ANALOG_AFTER_DIGITAL;
     let mut open_since: Option<Instant> = None;
     let mut last_act = 0u64;
+    let mut noise = dsp::noise::NoiseDetector::default();
+    // The listened signal looks digital, so its FM audio would only be buzz.
+    let mut data_signal = false;
     let mut analog8k: Vec<f32> = Vec::new();
     let sync_decoder = |mode: Mode,
                         protocols: Protocols,
@@ -588,6 +602,7 @@ fn run(
                         sweep_start: Instant::now(),
                         skip_until: HashMap::new(),
                         overstays: HashMap::new(),
+                        noise_only: HashMap::new(),
                     });
                     on_scan(ScanEvent::Status {
                         state: "sweeping",
@@ -635,6 +650,7 @@ fn run(
                 Command::ScanSkip => {
                     if let Some(sc) = scan.as_mut() {
                         if let ScanPhase::Hold { freq, .. } = sc.phase {
+                            sc.noise_only.remove(&freq);
                             sc.skip_until.insert(freq, Instant::now() + SCAN_SKIP_FOR);
                             let hop = sc.advance(&mut on_scan);
                             if dev.set_center_freq(hop).is_ok() {
@@ -716,14 +732,22 @@ fn run(
                     } else if let Some(bins) = sc.fft.take_db() {
                         sc.skip_until.retain(|_, t| *t > now);
                         let skip = &sc.skip_until;
+                        sc.noise_only.retain(|f, _| skip.contains_key(f));
                         let (_, mut hits) = scanner::detect(
                             &bins,
                             center,
                             sample_rate,
                             &sc.cfg,
                             SCAN_CHANNEL_BW,
-                            |f| lockouts.contains(&f) || skip.contains_key(&f),
+                            |f| lockouts.contains(&f),
                         );
+                        hits.retain(|h| {
+                            !skip.contains_key(&h.freq_hz)
+                                || sc
+                                    .noise_only
+                                    .get(&h.freq_hz)
+                                    .is_some_and(|l| h.above_floor_db >= l + SCAN_NOISE_RISE_DB)
+                        });
                         if dec_act.is_some() && sc.cfg.skip_carriers && !protocols.has_analog() {
                             hits.retain(|h| {
                                 scanner::occupied_width(
@@ -754,8 +778,11 @@ fn run(
                                 quiet_since: None,
                                 measured: 0,
                                 started: now,
+                                level: h.above_floor_db,
+                                heard: false,
                                 act0: dec_act,
                             };
+                            noise.reset();
                             on_scan(ScanEvent::Status {
                                 state: "holding",
                                 freq_hz: h.freq_hz,
@@ -785,14 +812,21 @@ fn run(
                     quiet_since,
                     measured,
                     started,
+                    level: level0,
+                    heard,
                     act0,
                 } => {
                     sc.fft.process(&iq);
+                    let heard = heard || noise.noisy() == Some(false) || dec_act != act0;
+                    let hiss = noise.noisy() == Some(true)
+                        && now.saturating_duration_since(last_digital) >= ANALOG_AFTER_DIGITAL;
                     let mut next = ScanPhase::Hold {
                         freq,
                         quiet_since,
                         measured: measured + 1,
                         started,
+                        level: level0,
+                        heard,
                         act0,
                     };
                     // Digital: nothing decodable here (steady carrier, analog, data) -> move on.
@@ -804,7 +838,17 @@ fn run(
                             || (!protocols.has_analog()
                                 && dec_act == act0
                                 && now - started >= SCAN_DIGITAL_GRACE));
-                    if undecoded {
+                    if hiss && !heard && now - started >= SCAN_NOISE_GRACE {
+                        sc.skip_until.insert(freq, now + SCAN_UNDECODED_SKIP);
+                        sc.noise_only.insert(freq, level0);
+                        let hop = sc.advance(&mut on_scan);
+                        if dev.set_center_freq(hop).is_ok() {
+                            center = dev.center_freq();
+                            spectrum.reset();
+                        }
+                        next = ScanPhase::Settle(SCAN_SETTLE_BLOCKS);
+                    } else if undecoded {
+                        sc.noise_only.remove(&freq);
                         let locked = sc.cfg.undecoded == scanner::Undecoded::Lock;
                         if locked {
                             lockouts.insert(freq);
@@ -834,6 +878,7 @@ fn run(
                         let n = sc.overstays.entry(freq).or_insert(0);
                         let skip = overstay_skip(*n);
                         *n += 1;
+                        sc.noise_only.remove(&freq);
                         sc.skip_until.insert(freq, now + skip);
                         let hop = sc.advance(&mut on_scan);
                         if dev.set_center_freq(hop).is_ok() {
@@ -851,9 +896,10 @@ fn run(
                                 SCAN_CHANNEL_BW,
                                 freq,
                             );
-                            let active = level.is_some_and(|l| {
-                                l >= sc.cfg.threshold_db - SCAN_HOLD_HYSTERESIS_DB
-                            });
+                            let active = !hiss
+                                && level.is_some_and(|l| {
+                                    l >= sc.cfg.threshold_db - SCAN_HOLD_HYSTERESIS_DB
+                                });
                             let quiet = if active {
                                 None
                             } else {
@@ -864,6 +910,8 @@ fn run(
                                 quiet_since: quiet,
                                 measured: 0,
                                 started,
+                                level: level0,
+                                heard,
                                 act0,
                             };
                             if quiet.is_some_and(|q| {
@@ -912,13 +960,23 @@ fn run(
         }
         let (p, mut open) = demod.process(&iq, &mut audio_buf);
         // Signal identification of the listened channel.
+        // FM hiss detection; other modes never count as noise.
+        if demod.mode() == Mode::Nfm || (demod.mode() == Mode::Digital && protocols.has_fm()) {
+            noise.push(&audio_buf, demod.audio_rate());
+        } else {
+            noise.reset();
+        }
+        let hiss = noise.noisy() == Some(true);
         if let Some(sink) = &cfg.on_ident {
             if (center, vfo_offset) != (ident_center, ident_offset) {
                 ident.reset();
+                noise.reset();
+                data_signal = false;
                 ident_center = center;
                 ident_offset = vfo_offset;
             }
             if let Some(id) = ident.push(demod.if_samples()) {
+                data_signal = id.family == "fsk" || id.family == "psk";
                 (sink.0)(id);
             }
         }
@@ -941,7 +999,7 @@ fn run(
         channel_db = 0.7 * channel_db + 0.3 * p;
         let listen_hz = (center as i64 + vfo_offset as i64) as u32;
         // Without a squelch, analog audio only has a start and an end while scanning.
-        let analog_over = open && (squelch_db.is_some() || scan.is_some());
+        let analog_over = open && !hiss && (squelch_db.is_some() || scan.is_some());
         if let Some(d) = decoder.as_mut() {
             d.feed(&audio_buf);
             d.take_audio(&mut decoded);
@@ -958,6 +1016,8 @@ fn run(
             // Digital + FM/AM: plain analog audio when no digital call is on air.
             let analog = protocols.has_analog()
                 && !d.blocked()
+                && !hiss
+                && !data_signal
                 && decoded.is_empty()
                 && now - last_digital >= ANALOG_AFTER_DIGITAL
                 && open_since.is_some_and(|t| now - t >= ANALOG_FALLBACK_DELAY);
