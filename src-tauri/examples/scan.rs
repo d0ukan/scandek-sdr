@@ -3,9 +3,11 @@
 //! Sweeps the band with the engine's scanner and prints hits, holds and sweep times.
 
 use sdr_play_lib::calllog::CallLog;
+use sdr_play_lib::decoder::Protocols;
 use sdr_play_lib::device::RtlSdr;
 use sdr_play_lib::dsp::demod::Mode;
 use sdr_play_lib::engine::{Command, Engine, EngineConfig, ScanEvent};
+use sdr_play_lib::ident::IdentSink;
 use sdr_play_lib::recorder::{Recorder, VoiceSink};
 use sdr_play_lib::scanner::ScanConfig;
 use std::sync::Arc;
@@ -43,11 +45,17 @@ fn main() -> Result<(), String> {
         }
         None => None,
     };
+    let digital = std::env::var("SCAN_DIGITAL").is_ok();
     let cfg = EngineConfig {
         on_voice,
         gain: std::env::var("SCAN_GAIN").ok().and_then(|g| g.parse().ok()),
         center_hz: start,
-        mode: Mode::Nfm,
+        // SCAN_DIGITAL=1: P25 + FM in digital mode, like the app's usual setting.
+        mode: if digital { Mode::Digital } else { Mode::Nfm },
+        protocols: Protocols(Protocols::P25 | Protocols::FM),
+        on_ident: Some(IdentSink(Arc::new(|id| {
+            println!("        {} ({})", id.label, id.family)
+        }))),
         audio: false,
         ..Default::default()
     };

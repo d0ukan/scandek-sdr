@@ -207,6 +207,9 @@ const SCAN_SESSION_SKIP: Duration = Duration::from_secs(24 * 3600);
 const SCAN_NOISE_GRACE: Duration = Duration::from_millis(1000);
 /// ...until its signal gets this much stronger, dB.
 const SCAN_NOISE_RISE_DB: f32 = 6.0;
+/// With FM on: a held channel with neither sound nor a decoded call for this long (empty
+/// carrier, data) is skipped. Longer than the pauses people make while talking.
+const SCAN_LIFELESS_GRACE: Duration = Duration::from_secs(5);
 /// Digital mode: narrower than this is a plain carrier, not a digital signal.
 const SCAN_MIN_DIGITAL_WIDTH_HZ: f64 = 2_500.0;
 /// Digital + FM: analog audio starts only after the squelch has been open this
@@ -444,6 +447,8 @@ fn run(
     let mut noise = dsp::noise::NoiseDetector::default();
     // The listened signal looks digital, so its FM audio would only be buzz.
     let mut data_signal = false;
+    // Since when the held channel has given nothing worth hearing.
+    let mut lifeless_since: Option<Instant> = None;
     let mut analog8k: Vec<f32> = Vec::new();
     let mut to_8k = dsp::filter::Averager::default();
     let sync_decoder = |mode: Mode,
@@ -798,6 +803,8 @@ fn run(
                                 act0: dec_act,
                             };
                             noise.reset();
+                            data_signal = false;
+                            lifeless_since = None;
                             on_scan(ScanEvent::Status {
                                 state: "holding",
                                 freq_hz: h.freq_hz,
@@ -844,7 +851,6 @@ fn run(
                         heard,
                         act0,
                     };
-                    // Digital: nothing decodable here (steady carrier, analog, data) -> move on.
                     // Digital: nothing decodable here (steady carrier, analog, data), or only
                     // a protocol the user did not select -> move on. With FM on, analog counts.
                     let blocked = decoder.as_ref().is_some_and(|d| d.blocked());
@@ -853,6 +859,8 @@ fn run(
                             || (!protocols.has_analog()
                                 && dec_act == act0
                                 && now - started >= SCAN_DIGITAL_GRACE));
+                    let lifeless = noise.steady()
+                        || lifeless_since.is_some_and(|t| now - t >= SCAN_LIFELESS_GRACE);
                     if hiss && !heard && now - started >= SCAN_NOISE_GRACE {
                         sc.skip_until.insert(freq, now + SCAN_UNDECODED_SKIP);
                         sc.noise_only.insert(freq, level0);
@@ -862,13 +870,15 @@ fn run(
                             spectrum.reset();
                         }
                         next = ScanPhase::Settle(SCAN_SETTLE_BLOCKS);
-                    } else if undecoded {
+                    } else if undecoded || lifeless {
                         sc.noise_only.remove(&freq);
-                        let locked = sc.cfg.undecoded == scanner::Undecoded::Lock;
+                        // Silence alone is no reason to lock a channel out for good.
+                        let locked = undecoded && sc.cfg.undecoded == scanner::Undecoded::Lock;
                         if locked {
                             lockouts.insert(freq);
                         } else {
-                            let d = if sc.cfg.undecoded == scanner::Undecoded::Session {
+                            let d = if undecoded && sc.cfg.undecoded == scanner::Undecoded::Session
+                            {
                                 SCAN_SESSION_SKIP
                             } else {
                                 SCAN_UNDECODED_SKIP
@@ -1085,6 +1095,17 @@ fn run(
                 a.push(&audio_buf);
             }
         }
+
+        let decoding = decoder.is_some()
+            && Instant::now().saturating_duration_since(last_digital) < ANALOG_AFTER_DIGITAL;
+        if decoding {
+            noise.restart_steady();
+        }
+        lifeless_since = if (hiss || noise.silent() || data_signal) && !decoding {
+            lifeless_since.or(Some(Instant::now()))
+        } else {
+            None
+        };
 
         if last_frame.elapsed() >= frame_interval {
             if let Some(bins_db) = spectrum.take_db() {

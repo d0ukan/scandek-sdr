@@ -13,6 +13,16 @@ const MIN_RMS: f32 = 0.42;
 /// Sample-to-sample change relative to the level: hiss 0.82-0.98, 4FSK 0.5, voice below.
 const MIN_ROUGHNESS: f32 = 0.7;
 
+/// Quieter than this (300 Hz deviation) nobody is talking: an empty carrier.
+const SILENT_RMS: f32 = 0.06;
+
+/// Speech and music change level all the time. Sound that stays within this ratio for
+/// [`STEADY_WINDOWS`] is a weak empty carrier, interference or data.
+/// Measured: interference up to 1.36, voice above 10.
+const STEADY_RATIO: f32 = 1.6;
+/// 5 s.
+const STEADY_WINDOWS: usize = 25;
+
 #[derive(Default)]
 pub struct NoiseDetector {
     prev: f32,
@@ -21,6 +31,8 @@ pub struct NoiseDetector {
     sq: f32,
     diff: f32,
     noisy: Option<bool>,
+    silent: bool,
+    levels: std::collections::VecDeque<f32>,
 }
 
 impl NoiseDetector {
@@ -32,6 +44,23 @@ impl NoiseDetector {
     /// Latest decision, or `None` until enough audio was heard.
     pub fn noisy(&self) -> Option<bool> {
         self.noisy
+    }
+
+    /// The carrier is on but carries no sound.
+    pub fn silent(&self) -> bool {
+        self.silent
+    }
+
+    /// The level has not moved for 5 s: nobody is talking.
+    pub fn steady(&self) -> bool {
+        let max = self.levels.iter().copied().fold(0.0, f32::max);
+        let min = self.levels.iter().copied().fold(f32::MAX, f32::min);
+        self.levels.len() == STEADY_WINDOWS && max < min * STEADY_RATIO
+    }
+
+    /// Starts the 5 s of [`steady`](Self::steady) again (a digital call is being decoded).
+    pub fn restart_steady(&mut self) {
+        self.levels.clear();
     }
 
     /// Feeds FM discriminator audio (1.0 = 5 kHz deviation).
@@ -48,6 +77,11 @@ impl NoiseDetector {
                 let n = WINDOW as f32;
                 let var = (self.sq / n - (self.sum / n).powi(2)).max(0.0);
                 let rough = self.diff / n / (2.0 * var + 1e-9);
+                self.silent = var.sqrt() < SILENT_RMS;
+                if self.levels.len() == STEADY_WINDOWS {
+                    self.levels.pop_front();
+                }
+                self.levels.push_back(var.sqrt());
                 self.noisy = Some(var.sqrt() > MIN_RMS && rough > MIN_ROUGHNESS);
                 (self.n, self.sum, self.sq, self.diff) = (0, 0.0, 0.0, 0.0);
             }
@@ -103,5 +137,42 @@ mod tests {
         // About 13 dB over the noise in the channel: weak but readable.
         assert_eq!(run(0.035, 0.1), Some(false));
         assert_eq!(NoiseDetector::default().noisy(), None);
+    }
+
+    #[test]
+    fn constant_sound_is_steady_and_syllables_are_not() {
+        let feed = |secs: usize, syllables: bool| {
+            let mut d = NoiseDetector::default();
+            let x: Vec<f32> = (0..48_000 * secs)
+                .map(|i| {
+                    let t = i as f32 / 48_000.0;
+                    let env = if syllables {
+                        0.6 + 0.4 * (t * 8.0).sin()
+                    } else {
+                        1.0
+                    };
+                    0.25 * env * (t * 4_000.0).sin()
+                })
+                .collect();
+            d.push(&x, 48_000);
+            d.steady()
+        };
+        assert!(feed(6, false));
+        assert!(!feed(4, false), "too early to tell");
+        assert!(!feed(6, true));
+    }
+
+    #[test]
+    fn empty_carrier_is_silent_and_voice_is_not() {
+        let feed = |level: f32| {
+            let mut d = NoiseDetector::default();
+            let x: Vec<f32> = (0..48_000)
+                .map(|i| level * (i as f32 * 0.05).sin())
+                .collect();
+            d.push(&x, 48_000);
+            d.silent()
+        };
+        assert!(feed(0.02));
+        assert!(!feed(0.2));
     }
 }
