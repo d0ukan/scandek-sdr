@@ -445,6 +445,7 @@ fn run(
     // The listened signal looks digital, so its FM audio would only be buzz.
     let mut data_signal = false;
     let mut analog8k: Vec<f32> = Vec::new();
+    let mut to_8k = dsp::filter::Averager::default();
     let sync_decoder = |mode: Mode,
                         protocols: Protocols,
                         decoder: &mut Option<Decoder>,
@@ -1039,11 +1040,7 @@ fn run(
                 // 48 kHz -> 8 kHz (the decoder's output rate); the demod already low-passed it.
                 let k = (demod.audio_rate() / decoder::OUTPUT_RATE).max(1) as usize;
                 analog8k.clear();
-                analog8k.extend(
-                    analog_src
-                        .chunks(k)
-                        .map(|c| c.iter().sum::<f32>() / c.len() as f32),
-                );
+                to_8k.process(analog_src, k, &mut analog8k);
             }
             if let Some(sink) = &cfg.on_voice {
                 if analog && analog_over {
@@ -1076,13 +1073,12 @@ fn run(
             };
             if let (Some(sink), true) = (&cfg.on_voice, analog_over && !kind.is_empty()) {
                 let k = (demod.audio_rate() / crate::recorder::RATE).max(1) as usize;
+                let mut samples = Vec::with_capacity(audio_buf.len() / k + 1);
+                to_8k.process(&audio_buf, k, &mut samples);
                 (sink.0)(crate::recorder::Voice {
                     freq_hz: listen_hz,
                     kind,
-                    samples: audio_buf
-                        .chunks(k)
-                        .map(|c| c.iter().sum::<f32>() / c.len() as f32)
-                        .collect(),
+                    samples,
                 });
             }
             if let Some(a) = audio.as_mut() {

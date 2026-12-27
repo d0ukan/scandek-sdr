@@ -59,9 +59,46 @@ impl<T: Sample> FirDecimator<T> {
     }
 }
 
+/// Lowers the rate of already low-passed audio by averaging. Samples left over at the end
+/// of a block are kept for the next one: rounding every block up instead stretches the
+/// sound and puts a tiny jump at each block edge.
+#[derive(Default)]
+pub struct Averager {
+    sum: f32,
+    n: usize,
+}
+
+impl Averager {
+    /// Appends one output sample per `factor` input samples to `out`.
+    pub fn process(&mut self, input: &[f32], factor: usize, out: &mut Vec<f32>) {
+        for x in input {
+            self.sum += x;
+            self.n += 1;
+            if self.n >= factor {
+                out.push(self.sum / self.n as f32);
+                (self.sum, self.n) = (0.0, 0);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn averager_does_not_depend_on_block_size() {
+        let x: Vec<f32> = (0..48_000).map(|i| (i as f32 * 0.05).sin()).collect();
+        let mut whole = Vec::new();
+        Averager::default().process(&x, 6, &mut whole);
+        assert_eq!(whole.len(), 8_000);
+        let (mut a, mut parts) = (Averager::default(), Vec::new());
+        // The engine's blocks: 655 or 656 samples.
+        for b in x.chunks(655) {
+            a.process(b, 6, &mut parts);
+        }
+        assert_eq!(parts, whole);
+    }
 
     #[test]
     fn decimates_and_passes_dc() {
