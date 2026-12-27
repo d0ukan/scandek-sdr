@@ -1,9 +1,9 @@
 //! Hardware smoke test without the UI:
 //!   cargo run --example probe -- [center_hz] [vfo_offset_hz] [nfm|am|wfm] [seconds] [audio]
-//! Opens device 0, streams, and prints spectrum and channel statistics.
+//! Opens the first receiver (or number SDR_DEVICE), streams, and prints spectrum and channel statistics.
 //! Pass `audio` as the last argument to also play the demodulated sound.
 
-use sdr_play_lib::device::{list_devices, RtlSdr};
+use sdr_play_lib::device::{list_devices, Radio};
 use sdr_play_lib::dsp::demod::Mode;
 use sdr_play_lib::engine::{Engine, EngineConfig};
 use std::sync::{Arc, Mutex};
@@ -26,7 +26,7 @@ fn main() -> Result<(), String> {
     let audio = args.get(4).is_some_and(|s| s == "audio");
 
     println!("devices: {:?}", list_devices());
-    let dev = RtlSdr::open(0)?;
+    let dev = Radio::open_default()?;
     println!("tuner: {}", dev.tuner_name());
 
     let frames = Arc::new(Mutex::new(Vec::new()));

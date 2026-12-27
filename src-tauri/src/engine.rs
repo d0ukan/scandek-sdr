@@ -4,24 +4,26 @@
 
 use crate::audio::AudioOut;
 use crate::decoder::{self, ApiEvent, Decoder, EventSink, Protocols};
-use crate::device::RtlSdr;
+use crate::device::{DeviceId, IqStream, Radio};
 use crate::dsp::agc::{AutoGain, OverloadWatch};
 use crate::dsp::demod::{Demodulator, Mode};
 use crate::dsp::{self, spectrum::SpectrumAnalyzer, Complex32};
 use crate::scanner::{self, ScanConfig};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// Bytes per USB read: 32768 complex samples (~14 ms at 2.4 MS/s).
 const READ_BYTES: usize = 65536;
-/// Software AGC starting tuner gain, tenths of a dB.
-const AUTO_GAIN_START: i32 = 300;
+/// Blocks buffered between the USB thread and this one.
+const STREAM_QUEUE: usize = 256;
+/// How often to look for a receiver that was unplugged.
+const RECONNECT_EVERY: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 2000 });
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -306,18 +308,16 @@ impl Engine {
     /// Applies `cfg` to the device and starts the reader thread.
     /// `on_error` receives non-fatal warnings and the fatal error that stops the engine.
     pub fn start(
-        mut dev: RtlSdr,
+        mut dev: Radio,
         cfg: EngineConfig,
         on_frame: FrameSink,
         on_error: ErrorSink,
         on_event: EventSink,
         on_scan: ScanSink,
     ) -> Result<Self, String> {
-        dev.set_sample_rate(cfg.sample_rate)?;
-        dev.set_center_freq(cfg.center_hz)?;
-        dev.set_ppm(cfg.ppm)?;
         // Automatic gain is handled by our software AGC on top of a manual tuner gain.
-        dev.set_gain(Some(cfg.gain.unwrap_or(AUTO_GAIN_START)))?;
+        let gain = cfg.gain.unwrap_or(dev.start_gain());
+        apply_settings(&mut dev, cfg.sample_rate, cfg.center_hz, cfg.ppm, gain)?;
 
         let (tx, rx) = mpsc::channel();
         let handle = std::thread::Builder::new()
@@ -350,8 +350,51 @@ impl Drop for Engine {
     }
 }
 
+fn apply_settings(
+    dev: &mut Radio,
+    sample_rate: u32,
+    center_hz: u32,
+    ppm: i32,
+    gain: i32,
+) -> Result<(), String> {
+    dev.set_sample_rate(sample_rate)?;
+    dev.set_center_freq(center_hz)?;
+    dev.set_ppm(ppm)?;
+    dev.set_gain(gain)
+}
+
+/// Waits for a lost receiver to come back and `open` it. Commands that arrive meanwhile
+/// are kept in `later`. `None` = stop was requested.
+fn reconnect(
+    id: &DeviceId,
+    rx: &Receiver<Command>,
+    later: &mut VecDeque<Command>,
+    setup: impl Fn(&mut Radio) -> Result<(), String>,
+) -> Option<(Radio, IqStream)> {
+    let mut next = Instant::now() + RECONNECT_EVERY;
+    loop {
+        match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
+            Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => return None,
+            Ok(cmd) => {
+                later.push_back(cmd);
+                continue;
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        let opened = id.open().and_then(|mut dev| {
+            setup(&mut dev)?;
+            let stream = dev.start_stream(READ_BYTES as u32, STREAM_QUEUE)?;
+            Ok((dev, stream))
+        });
+        if let Ok(o) = opened {
+            return Some(o);
+        }
+        next = Instant::now() + RECONNECT_EVERY;
+    }
+}
+
 fn run(
-    mut dev: RtlSdr,
+    mut dev: Radio,
     cfg: EngineConfig,
     rx: Receiver<Command>,
     mut on_frame: FrameSink,
@@ -360,7 +403,7 @@ fn run(
     mut on_scan: ScanSink,
 ) {
     // A dedicated USB thread keeps the device serviced; we consume whole blocks here.
-    let stream = match dev.start_stream(32, READ_BYTES as u32, 256) {
+    let mut stream = match dev.start_stream(READ_BYTES as u32, STREAM_QUEUE) {
         Ok(s) => s,
         Err(e) => {
             on_error(format!("cannot start streaming: {e}"), true);
@@ -374,6 +417,9 @@ fn run(
     let mut spectrum = SpectrumAnalyzer::new(cfg.fft_size);
     let frame_interval = Duration::from_secs_f64(1.0 / cfg.fps.max(1) as f64);
     let mut last_frame = Instant::now();
+    let device_id = dev.id();
+    let mut later: VecDeque<Command> = VecDeque::new();
+    let mut ppm = cfg.ppm;
     let sample_rate = dev.sample_rate();
     let mut center = dev.center_freq();
     let mut vfo_offset = cfg.vfo_offset_hz;
@@ -381,14 +427,14 @@ fn run(
     let mut overload = OverloadWatch::default();
     let mut overload_band = 0;
     let mut auto_gain = if cfg.gain.is_none() {
-        AutoGain::new(tuner_gains.clone(), AUTO_GAIN_START)
+        AutoGain::new(tuner_gains.clone(), dev.start_gain())
     } else {
         None
     };
-    let mut gain_tenths = cfg.gain.unwrap_or(AUTO_GAIN_START);
+    let mut gain_tenths = cfg.gain.unwrap_or(dev.start_gain());
     if let Some(a) = &auto_gain {
         gain_tenths = a.gain();
-        let _ = dev.set_gain(Some(gain_tenths));
+        let _ = dev.set_gain(gain_tenths);
     }
 
     let mut demod = Demodulator::new(cfg.mode, sample_rate, vfo_offset as f64);
@@ -502,7 +548,7 @@ fn run(
     loop {
         // Apply pending commands between reads.
         loop {
-            let cmd = match rx.try_recv() {
+            let cmd = match later.pop_front().map_or_else(|| rx.try_recv(), Ok) {
                 Ok(c) => c,
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return,
@@ -549,9 +595,12 @@ fn run(
                     gain_tenths = g
                         .or(auto_gain.as_ref().map(|a| a.gain()))
                         .unwrap_or(gain_tenths);
-                    dev.set_gain(Some(gain_tenths))
+                    dev.set_gain(gain_tenths)
                 }
-                Command::SetPpm(p) => dev.set_ppm(p),
+                Command::SetPpm(p) => {
+                    ppm = p;
+                    dev.set_ppm(p)
+                }
                 Command::SetFftSize(n) => {
                     if n.is_power_of_two() && (256..=65536).contains(&n) {
                         spectrum = SpectrumAnalyzer::new(n);
@@ -685,10 +734,27 @@ fn run(
             Ok(block) => block,
             Err(_) => {
                 on_error(
-                    "device stopped delivering samples (unplugged?)".into(),
-                    true,
+                    "SDR bağlantısı koptu. Geri takılınca kendiliğinden devam edecek.".into(),
+                    false,
                 );
-                return;
+                // What was being received is over; a scan goes on with the next hop.
+                if let Some(sc) = scan.as_mut() {
+                    center = sc.advance(&mut on_scan);
+                }
+                // The old handle has to be closed before the receiver can be opened again.
+                drop(stream);
+                drop(dev);
+                let setup =
+                    |d: &mut Radio| apply_settings(d, sample_rate, center, ppm, gain_tenths);
+                let Some(back) = reconnect(&device_id, &rx, &mut later, setup) else {
+                    return;
+                };
+                (dev, stream) = back;
+                center = dev.center_freq();
+                reported_drops = 0;
+                spectrum.reset();
+                on_error("SDR yeniden bağlandı, devam ediyor.".into(), false);
+                continue;
             }
         };
         let n = raw.len();
@@ -709,14 +775,15 @@ fn run(
             overload_band = center / 50_000_000;
             overload = OverloadWatch::default();
         }
-        if auto_gain.is_none() && overload.update(&raw[..n]) {
+        let level = stream.level(&raw);
+        if auto_gain.is_none() && overload.update(level) {
             on_error(
                 "Kazanç bu frekans için çok yüksek, alıcı doyuyor: Ayarlar → Cihaz → Kazanç → Otomatik seç".into(),
                 false,
             );
         }
-        if let Some(g) = auto_gain.as_mut().and_then(|a| a.update(&raw[..n])) {
-            if dev.set_gain(Some(g)).is_ok() {
+        if let Some(g) = auto_gain.as_mut().and_then(|a| a.update(level)) {
+            if dev.set_gain(g).is_ok() {
                 gain_tenths = g;
             }
         }
@@ -1122,5 +1189,78 @@ fn run(
                 last_frame = Instant::now();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::fake::{Fake, State};
+    use std::sync::Mutex;
+
+    #[test]
+    fn scan_goes_on_after_the_receiver_was_unplugged() {
+        let fake = Fake(Arc::new(Mutex::new(State {
+            blocks: 40,
+            ..Default::default()
+        })));
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let sweeps = Arc::new(AtomicU32::new(0));
+        let (m, s) = (messages.clone(), sweeps.clone());
+        let dev = fake.open().unwrap();
+        let cfg = EngineConfig {
+            audio: false,
+            ..Default::default()
+        };
+        let engine = Engine::start(
+            dev,
+            cfg,
+            Box::new(|_| {}),
+            Box::new(move |e, fatal| m.lock().unwrap().push((e, fatal))),
+            Arc::new(|_| {}),
+            Box::new(move |ev| {
+                if let ScanEvent::Sweep { .. } = ev {
+                    s.fetch_add(1, Ordering::Relaxed);
+                }
+            }),
+        )
+        .unwrap();
+        engine
+            .send(Command::StartScan(ScanConfig {
+                start_hz: 158_000_000,
+                end_hz: 160_000_000,
+                raster_hz: 12_500,
+                threshold_db: 10.0,
+                hang_ms: 2000,
+                skip_carriers: true,
+                undecoded: Default::default(),
+                channels: Vec::new(),
+                max_hold_ms: 0,
+            }))
+            .unwrap();
+        // Not there the first few times it is looked for.
+        fake.0.lock().unwrap().refuse = 3;
+        let wait = |what: &str, done: &dyn Fn() -> bool| {
+            let t = Instant::now();
+            while !done() {
+                assert!(t.elapsed() < Duration::from_secs(10), "{what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait("reconnects twice", &|| fake.0.lock().unwrap().opened >= 3);
+        let before = sweeps.load(Ordering::Relaxed);
+        wait("keeps sweeping", &|| {
+            sweeps.load(Ordering::Relaxed) > before
+        });
+        assert!((158_000_000..=160_000_000).contains(&fake.tuned()));
+        assert!(engine.is_running());
+        assert!(messages.lock().unwrap().iter().all(|(_, fatal)| !fatal));
+
+        // Stopping works while the receiver is gone, too.
+        fake.0.lock().unwrap().refuse = usize::MAX;
+        std::thread::sleep(Duration::from_millis(100));
+        let t = Instant::now();
+        drop(engine);
+        assert!(t.elapsed() < Duration::from_secs(2));
     }
 }

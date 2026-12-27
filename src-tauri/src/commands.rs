@@ -2,7 +2,7 @@
 
 use crate::calllog::{self, CallLog, CallRow, Filter, FreqRow, RecordingRow};
 use crate::decoder::ApiEvent;
-use crate::device::{self, DeviceInfo, RtlSdr};
+use crate::device::{self, DeviceInfo, Radio};
 use crate::dsp::demod::Mode;
 use crate::engine::{Command, Engine, EngineConfig, ScanEvent};
 use crate::scanner::ScanConfig;
@@ -171,7 +171,7 @@ pub fn start(
         let _ = aprs_app.emit("aprs-packet", p);
     })));
 
-    let dev = RtlSdr::open(args.device_index)?;
+    let dev = Radio::open(args.device_index)?;
     let tuner = dev.tuner_name().to_string();
     let gains = dev.tuner_gains();
     let sample_rate = config.sample_rate;

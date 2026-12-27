@@ -1,4 +1,4 @@
-//! Software gain control for the RTL-SDR front end.
+//! Software gain control for the receiver front end.
 //!
 //! The tuner's own AGC does not back off enough for a handheld transmitting a few
 //! metres away. Worse, the tuner's LNA/mixer distort a strong signal well before the
@@ -32,12 +32,13 @@ pub struct OverloadWatch {
 }
 
 impl OverloadWatch {
-    /// Feeds one raw block; true once, when the overload has lasted long enough.
-    pub fn update(&mut self, raw: &[u8]) -> bool {
+    /// Feeds the level of one block (see [`measure`]); true once, when the overload has
+    /// lasted long enough.
+    pub fn update(&mut self, (clipped, _): (f32, f32)) -> bool {
         if self.reported {
             return false;
         }
-        if measure(raw).0 < OVERLOAD_CLIP {
+        if clipped < OVERLOAD_CLIP {
             self.blocks = 0;
             return false;
         }
@@ -56,7 +57,7 @@ pub struct AutoGain {
 }
 
 /// (clipped fraction, RMS of full scale) of a raw u8 I/Q block.
-fn measure(raw: &[u8]) -> (f32, f32) {
+pub fn measure(raw: &[u8]) -> (f32, f32) {
     let mut clipped = 0usize;
     let mut sum = 0f64;
     for &b in raw {
@@ -69,6 +70,20 @@ fn measure(raw: &[u8]) -> (f32, f32) {
     // Two bytes per complex sample: RMS of the complex magnitude.
     let n = raw.len() as f64;
     (clipped as f32 / n as f32, ((sum / n) * 2.0).sqrt() as f32)
+}
+
+/// The same for a block of signed samples (as raw bytes).
+pub fn measure_i8(raw: &[u8]) -> (f32, f32) {
+    let mut clipped = 0usize;
+    let mut sum = 0u64;
+    for &b in raw {
+        let v = b as i8 as i32;
+        clipped += (v == 127 || v == -128) as usize;
+        sum += (v * v) as u64;
+    }
+    let n = raw.len().max(1) as f64;
+    let rms = (sum as f64 / n * 2.0).sqrt() / 127.5;
+    (clipped as f32 / n as f32, rms as f32)
 }
 
 impl AutoGain {
@@ -92,12 +107,8 @@ impl AutoGain {
         self.gains[self.idx]
     }
 
-    /// Looks at one block of raw u8 I/Q; returns a new gain to apply, if any.
-    pub fn update(&mut self, raw: &[u8]) -> Option<i32> {
-        if raw.is_empty() {
-            return None;
-        }
-        let (clip_frac, rms) = measure(raw);
+    /// Looks at the level of one block (see [`measure`]); returns a new gain to apply, if any.
+    pub fn update(&mut self, (clip_frac, rms): (f32, f32)) -> Option<i32> {
         let now = Instant::now();
 
         if clip_frac > CLIP_LIMIT || rms > HIGH_RMS {
@@ -154,15 +165,24 @@ mod tests {
     }
 
     #[test]
+    fn signed_samples_measure_the_same() {
+        let u = block(51.0);
+        let s: Vec<u8> = u.iter().map(|&b| (b as i32 - 128) as i8 as u8).collect();
+        let (a, b) = (measure(&u), measure_i8(&s));
+        assert!((a.1 - b.1).abs() < 0.01 && b.0 == 0.0, "{a:?} {b:?}");
+        assert_eq!(measure_i8(&[127, 128, 0, 0]).0, 0.5);
+    }
+
+    #[test]
     fn overload_is_reported_once_and_only_when_it_lasts() {
-        let clipped = vec![255u8; 1000];
-        let fine = vec![140u8; 1000];
+        let clipped = measure(&[255u8; 1000]);
+        let fine = measure(&[140u8; 1000]);
         let mut w = OverloadWatch::default();
         for _ in 0..OVERLOAD_BLOCKS - 1 {
-            assert!(!w.update(&clipped));
+            assert!(!w.update(clipped));
         }
-        assert!(!w.update(&fine));
-        let n = (0..1000).filter(|_| w.update(&clipped)).count();
+        assert!(!w.update(fine));
+        let n = (0..1000).filter(|_| w.update(clipped)).count();
         assert_eq!(n, 1);
     }
 
@@ -174,8 +194,8 @@ mod tests {
             .map(|i| if i % 2 == 0 { 255 } else { 0 })
             .collect();
         a.last_change -= DOWN_INTERVAL;
-        assert_eq!(a.update(&clipped), Some(229)); // 3 steps down on heavy clipping
-        assert_eq!(a.update(&clipped), None); // rate-limited
+        assert_eq!(a.update(measure(&clipped)), Some(229)); // 3 steps down on heavy clipping
+        assert_eq!(a.update(measure(&clipped)), None); // rate-limited
     }
 
     #[test]
@@ -183,20 +203,20 @@ mod tests {
         let mut a = AutoGain::new(gains(), 300).unwrap();
         a.last_change -= DOWN_INTERVAL;
         // complex RMS ~0.28, no clipping: one step down
-        assert_eq!(a.update(&block(25.0)), Some(280));
+        assert_eq!(a.update(measure(&block(25.0))), Some(280));
         // complex RMS ~0.57 (> 2x the limit): two steps down
         a.last_change -= DOWN_INTERVAL;
-        assert_eq!(a.update(&block(51.0)), Some(229));
+        assert_eq!(a.update(measure(&block(51.0))), Some(229));
     }
 
     #[test]
     fn climbs_slowly_when_quiet() {
         let mut a = AutoGain::new(gains(), 300).unwrap();
         let quiet = block(2.0);
-        assert_eq!(a.update(&quiet), None);
+        assert_eq!(a.update(measure(&quiet)), None);
         a.quiet_since -= UP_INTERVAL;
         a.last_change -= UP_INTERVAL;
-        assert_eq!(a.update(&quiet), Some(328));
+        assert_eq!(a.update(measure(&quiet)), Some(328));
     }
 
     #[test]
@@ -205,6 +225,6 @@ mod tests {
         a.quiet_since -= UP_INTERVAL;
         a.last_change -= UP_INTERVAL;
         // complex RMS ~0.14: between LOW_RMS and HIGH_RMS
-        assert_eq!(a.update(&block(13.0)), None);
+        assert_eq!(a.update(measure(&block(13.0))), None);
     }
 }

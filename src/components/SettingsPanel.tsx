@@ -198,7 +198,7 @@ export function SettingsPanel(p: Props) {
                 ))}
               </tbody>
             </table>
-            <p className="hint">ScanDek SDR · RTL-SDR alıcı ve dijital ses çözücü (dsd-neo).</p>
+            <p className="hint">ScanDek SDR · RTL-SDR ve HackRF One alıcı, dijital ses çözücü (dsd-neo).</p>
           </Section>
         )}
       </div>
@@ -231,7 +231,7 @@ function DeviceSection(p: Props) {
       </Row>
       <Row label="Frekans düzeltme">
         <input type="number" value={p.ppm} onChange={(e) => p.onPpm(Number(e.target.value) || 0)} />
-        <small>ppm (V4 için 0)</small>
+        <small>ppm (RTL-SDR V4 için 0)</small>
       </Row>
     </Section>
   );

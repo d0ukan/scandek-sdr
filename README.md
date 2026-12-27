@@ -29,6 +29,9 @@ Tauri 2 (Rust + React/TypeScript) ile yazıldı. Dijital ses çözümü için [d
 ## Donanım
 
 - RTL-SDR Blog V4 üzerinde test edildi. Diğer RTL2832U tabanlı alıcılar da büyük olasılıkla çalışır.
+- HackRF One da kullanılabilir (yalnızca alıcı olarak; program HackRF ile yayın yapmaz). Kart 9,6 MS/s'de çalışır, program bunu 2,4 MS/s'ye indirir. RF ön yükselteci ve anten beslemesi kapalı tutulur.
+- Birden fazla alıcı takılıysa Ayarlar → Cihaz'dan seçilir.
+- USB bağlantısı koparsa program alıcıyı bekler, geri takılınca taramaya veya dinlemeye kendiliğinden devam eder.
 - Windows'ta alıcının WinUSB sürücüsüyle kurulu olması gerekir (Zadig ile).
 
 ## Kurulum (geliştirme)

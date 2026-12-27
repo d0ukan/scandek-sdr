@@ -4,7 +4,7 @@
 
 use sdr_play_lib::calllog::CallLog;
 use sdr_play_lib::decoder::Protocols;
-use sdr_play_lib::device::RtlSdr;
+use sdr_play_lib::device::Radio;
 use sdr_play_lib::dsp::demod::Mode;
 use sdr_play_lib::engine::{Command, Engine, EngineConfig, ScanEvent};
 use sdr_play_lib::ident::IdentSink;
@@ -29,7 +29,7 @@ fn main() -> Result<(), String> {
     let thr: f32 = a.get(3).map(|s| s.parse().unwrap()).unwrap_or(10.0);
     let max_hold: u32 = a.get(4).map(|s| s.parse().unwrap()).unwrap_or(0);
 
-    let dev = RtlSdr::open(0)?;
+    let dev = Radio::open_default()?;
     let mut writer = None;
     let on_voice = match a.get(5).map(std::path::PathBuf::from) {
         Some(dir) => {

@@ -57,7 +57,10 @@ function GainReadout() {
 
 export default function App() {
   const [devices, setDevices] = useState<ipc.DeviceInfo[]>([]);
-  const [deviceIndex, setDeviceIndex] = useState(0);
+  const [chosenDevice, setChosenDevice] = usePersistent("deviceIndex", 0);
+  // The chosen receiver, or the first one while that is not plugged in.
+  const device = devices.find((d) => d.index === chosenDevice) ?? devices[0];
+  const deviceIndex = device?.index ?? 0;
   const [running, setRunning] = useState(false);
   const [logOpen, setLogOpen] = useState(false);
   const [aprsOpen, setAprsOpen] = useState(false);
@@ -241,6 +244,18 @@ export default function App() {
       clearInterval(timer);
     };
   }, [refreshDevices]);
+
+  // Notice a receiver that is plugged in later.
+  const noDevice = devices.length === 0;
+  useEffect(() => {
+    if (!noDevice) return;
+    const t = setInterval(refreshDevices, 3000);
+    return () => clearInterval(t);
+  }, [noDevice, refreshDevices]);
+  // The list may be old when the settings are opened to pick a receiver.
+  useEffect(() => {
+    if (settingsOpen) refreshDevices();
+  }, [settingsOpen, refreshDevices]);
 
   const whenRunning = (fn: () => Promise<void>) => {
     if (running) fn().catch(report);
@@ -660,7 +675,11 @@ export default function App() {
                 onOpenRecDir={() => ipc.openRecordingsDir().catch(report)}
                 devices={devices}
                 deviceIndex={deviceIndex}
-                onDeviceIndex={setDeviceIndex}
+                onDeviceIndex={(i) => {
+                  setChosenDevice(i);
+                  setGainState(null); // gain numbers mean something else on another receiver
+                  setInfo(null);
+                }}
                 running={running}
                 step={step}
                 onStep={setStep}
@@ -777,7 +796,7 @@ export default function App() {
       <div className="statusbar">
         <span className={running ? "dot on" : "dot"} />
         <span>{running ? "Çalışıyor" : "Durdu"}</span>
-        {info && <span>{devices[deviceIndex]?.product || "SDR"} · {info.tuner}</span>}
+        {info && <span>{device?.product || "SDR"} · {info.tuner}</span>}
         {running && <span>{fps} fps</span>}
         {running && <GainReadout />}
         {aprsCount > 0 && (

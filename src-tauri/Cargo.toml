@@ -23,6 +23,7 @@ rustfft = "6"
 cpal = "0.18.2"
 ringbuf = "0.6.0"
 rusqlite = { version = "0.32", features = ["bundled"] }
+nusb = "0.2.10"
 
 [profile.dev.package."*"]
 # DSP code is too slow unoptimized; optimize dependencies even in dev builds.

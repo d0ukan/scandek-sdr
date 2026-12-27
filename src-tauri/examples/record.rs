@@ -1,8 +1,8 @@
-//! Records raw RTL-SDR I/Q (u8 interleaved, 2.4 MS/s) to a file for offline testing:
+//! Records raw I/Q (u8 interleaved, 2.4 MS/s) to a file for offline testing:
 //!   cargo run --example record -- <center_hz> <seconds> <out_file> [gain_tenths_db]
 //! Uses the same async stream as the app and reports any lost samples.
 
-use sdr_play_lib::device::RtlSdr;
+use sdr_play_lib::device::Radio;
 use std::io::Write;
 use std::time::{Duration, Instant};
 
@@ -16,14 +16,14 @@ fn main() -> Result<(), String> {
     let out = &args[2];
     let gain: Option<i32> = args.get(3).map(|s| s.parse().unwrap());
 
-    let mut dev = RtlSdr::open(0)?;
+    let mut dev = Radio::open_default()?;
     dev.set_sample_rate(2_400_000)?;
     dev.set_center_freq(center)?;
     dev.set_ppm(0)?;
-    dev.set_gain(gain)?;
+    dev.set_gain(gain.unwrap_or(dev.start_gain()))?;
 
     let mut file = std::io::BufWriter::new(std::fs::File::create(out).map_err(|e| e.to_string())?);
-    let stream = dev.start_stream(32, 65536, 256)?;
+    let stream = dev.start_stream(65536, 256)?;
     let start = Instant::now();
     let end = start + Duration::from_secs(secs);
     let mut total = 0usize;

@@ -1,11 +1,14 @@
-//! Safe wrapper around librtlsdr.
+//! SDR receivers: RTL-SDR (safe wrapper around librtlsdr) and HackRF One.
 
 mod ffi;
+mod hackrf;
+
+use hackrf::HackRf;
 
 use serde::Serialize;
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_int, c_void};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -21,7 +24,165 @@ pub struct DeviceInfo {
     pub serial: String,
 }
 
+/// HackRF boards are numbered from here, so plugging in an RTL-SDR does not renumber them.
+const HACKRF_INDEX: u32 = 100;
+
+/// Every connected receiver, RTL-SDRs first.
 pub fn list_devices() -> Vec<DeviceInfo> {
+    let mut all = list_rtlsdr();
+    all.extend(hackrf::list(HACKRF_INDEX));
+    all
+}
+
+/// Finds the same receiver again after it was unplugged.
+#[derive(Clone)]
+pub enum DeviceId {
+    Rtl(u32),
+    /// Serial number.
+    HackRf(String),
+    #[cfg(test)]
+    Fake(fake::Fake),
+}
+
+impl DeviceId {
+    pub fn open(&self) -> Result<Radio, String> {
+        match self {
+            Self::Rtl(i) => Ok(Radio::Rtl(RtlSdr::open(*i)?, *i)),
+            Self::HackRf(s) => Ok(Radio::HackRf(HackRf::open_serial(s)?)),
+            #[cfg(test)]
+            Self::Fake(f) => f.open(),
+        }
+    }
+}
+
+/// An open receiver of any kind. All deliver interleaved unsigned 8-bit I/Q.
+pub enum Radio {
+    Rtl(RtlSdr, u32),
+    HackRf(HackRf),
+    #[cfg(test)]
+    Fake(fake::Fake),
+}
+
+/// Runs the same call on whichever receiver it is.
+macro_rules! each {
+    ($radio:expr, $d:ident => $call:expr, fake => $fake:expr) => {
+        match $radio {
+            Radio::Rtl($d, _) => $call,
+            Radio::HackRf($d) => $call,
+            #[cfg(test)]
+            Radio::Fake(_) => $fake,
+        }
+    };
+}
+
+impl Radio {
+    /// `index` as given by [`list_devices`].
+    pub fn open(index: u32) -> Result<Self, String> {
+        match index.checked_sub(HACKRF_INDEX) {
+            Some(n) => Ok(Self::HackRf(HackRf::open_nth(n as usize)?)),
+            None => DeviceId::Rtl(index).open(),
+        }
+    }
+
+    /// The receiver numbered by the environment variable `SDR_DEVICE`, else the first one.
+    pub fn open_default() -> Result<Self, String> {
+        let index = match std::env::var("SDR_DEVICE") {
+            Ok(i) => i.parse().map_err(|_| "SDR_DEVICE is not a number")?,
+            Err(_) => list_devices().first().ok_or("no receiver found")?.index,
+        };
+        Self::open(index)
+    }
+
+    pub fn id(&self) -> DeviceId {
+        match self {
+            Self::Rtl(_, i) => DeviceId::Rtl(*i),
+            Self::HackRf(h) => DeviceId::HackRf(h.serial().into()),
+            #[cfg(test)]
+            Self::Fake(f) => DeviceId::Fake(f.clone()),
+        }
+    }
+
+    pub fn tuner_name(&self) -> &'static str {
+        match self {
+            Self::Rtl(d, _) => d.tuner_name(),
+            Self::HackRf(_) => "HackRF",
+            #[cfg(test)]
+            Self::Fake(_) => "fake",
+        }
+    }
+
+    /// Supported gains in tenths of a dB.
+    pub fn tuner_gains(&self) -> Vec<i32> {
+        match self {
+            Self::Rtl(d, _) => d.tuner_gains(),
+            Self::HackRf(_) => HackRf::gains(),
+            #[cfg(test)]
+            Self::Fake(_) => vec![0, 100, 200],
+        }
+    }
+
+    /// Where automatic gain starts, tenths of a dB.
+    pub fn start_gain(&self) -> i32 {
+        match self {
+            Self::HackRf(_) => 560,
+            _ => 300,
+        }
+    }
+
+    pub fn set_sample_rate(&mut self, rate: u32) -> Result<(), String> {
+        each!(self, d => d.set_sample_rate(rate), fake => Ok(()))
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        each!(self, d => d.sample_rate(), fake => 2_400_000)
+    }
+
+    pub fn set_center_freq(&mut self, hz: u32) -> Result<(), String> {
+        match self {
+            Self::Rtl(d, _) => d.set_center_freq(hz),
+            Self::HackRf(d) => d.set_center_freq(hz),
+            #[cfg(test)]
+            Self::Fake(f) => f.tune(hz),
+        }
+    }
+
+    pub fn center_freq(&self) -> u32 {
+        match self {
+            Self::Rtl(d, _) => d.center_freq(),
+            Self::HackRf(d) => d.center_freq(),
+            #[cfg(test)]
+            Self::Fake(f) => f.tuned(),
+        }
+    }
+
+    pub fn set_ppm(&mut self, ppm: i32) -> Result<(), String> {
+        each!(self, d => d.set_ppm(ppm), fake => Ok(()))
+    }
+
+    /// Manual gain in tenths of a dB.
+    pub fn set_gain(&mut self, tenths: i32) -> Result<(), String> {
+        match self {
+            Self::Rtl(d, _) => d.set_gain(Some(tenths)),
+            Self::HackRf(d) => d.set_gain(tenths),
+            #[cfg(test)]
+            Self::Fake(_) => Ok(()),
+        }
+    }
+
+    /// Starts streaming blocks of `buf_len` bytes (a multiple of 512). `queue` is the
+    /// number of blocks buffered between the USB thread and the consumer. The stream
+    /// must be dropped before the radio.
+    pub fn start_stream(&mut self, buf_len: u32, queue: usize) -> Result<IqStream, String> {
+        match self {
+            Self::Rtl(d, _) => d.start_stream(32, buf_len, queue),
+            Self::HackRf(d) => d.start_stream(buf_len, queue),
+            #[cfg(test)]
+            Self::Fake(f) => f.start_stream(buf_len),
+        }
+    }
+}
+
+fn list_rtlsdr() -> Vec<DeviceInfo> {
     let count = unsafe { ffi::rtlsdr_get_device_count() };
     (0..count)
         .map(|index| {
@@ -224,6 +385,31 @@ unsafe extern "C" fn on_async_block(buf: *mut u8, len: u32, ctx: *mut c_void) {
 pub struct IqStream {
     rx: Receiver<Vec<u8>>,
     dropped: Arc<AtomicU64>,
+    /// Set when the blocks are not the converter's own samples.
+    level: Option<Arc<AdcLevel>>,
+    /// Stops the USB thread when dropped.
+    _guard: Box<dyn std::any::Any>,
+}
+
+/// (clipped fraction, RMS) at the receiver's converter, for the gain control.
+#[derive(Default)]
+struct AdcLevel(AtomicU32, AtomicU32);
+
+impl AdcLevel {
+    fn set(&self, (clip, rms): (f32, f32)) {
+        self.0.store(clip.to_bits(), Ordering::Relaxed);
+        self.1.store(rms.to_bits(), Ordering::Relaxed);
+    }
+
+    fn get(&self) -> (f32, f32) {
+        (
+            f32::from_bits(self.0.load(Ordering::Relaxed)),
+            f32::from_bits(self.1.load(Ordering::Relaxed)),
+        )
+    }
+}
+
+struct RtlGuard {
     dev: DevPtr,
     handle: Option<JoinHandle<()>>,
 }
@@ -239,9 +425,18 @@ impl IqStream {
     pub fn dropped_samples(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
     }
+
+    /// (clipped fraction, RMS of full scale) at the converter; `raw` is the block just
+    /// received, which is measured itself where it comes straight from the converter.
+    pub fn level(&self, raw: &[u8]) -> (f32, f32) {
+        match &self.level {
+            Some(l) => l.get(),
+            None => crate::dsp::agc::measure(raw),
+        }
+    }
 }
 
-impl Drop for IqStream {
+impl Drop for RtlGuard {
     fn drop(&mut self) {
         if let Some(h) = self.handle.take() {
             // cancel_async is a no-op if read_async has not started yet, so repeat it
@@ -297,8 +492,11 @@ impl RtlSdr {
         Ok(IqStream {
             rx,
             dropped,
-            dev,
-            handle: Some(handle),
+            level: None,
+            _guard: Box::new(RtlGuard {
+                dev,
+                handle: Some(handle),
+            }),
         })
     }
 }
@@ -306,5 +504,65 @@ impl RtlSdr {
 impl Drop for RtlSdr {
     fn drop(&mut self) {
         unsafe { ffi::rtlsdr_close(self.dev) };
+    }
+}
+
+/// A receiver that can be "unplugged", for testing the engine.
+#[cfg(test)]
+pub mod fake {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    pub struct State {
+        /// Blocks delivered per connection before it breaks.
+        pub blocks: usize,
+        /// Opening fails this many times.
+        pub refuse: usize,
+        pub opened: usize,
+        pub center: u32,
+    }
+
+    #[derive(Clone, Default)]
+    pub struct Fake(pub Arc<Mutex<State>>);
+
+    impl Fake {
+        pub fn open(&self) -> Result<Radio, String> {
+            let mut s = self.0.lock().unwrap();
+            if s.refuse > 0 {
+                s.refuse -= 1;
+                return Err("not there".into());
+            }
+            s.opened += 1;
+            s.center = 0;
+            Ok(Radio::Fake(self.clone()))
+        }
+
+        pub fn tune(&self, hz: u32) -> Result<(), String> {
+            self.0.lock().unwrap().center = hz;
+            Ok(())
+        }
+
+        pub fn tuned(&self) -> u32 {
+            self.0.lock().unwrap().center
+        }
+
+        pub fn start_stream(&self, buf_len: u32) -> Result<IqStream, String> {
+            let (tx, rx) = mpsc::sync_channel(4);
+            let blocks = self.0.lock().unwrap().blocks;
+            std::thread::spawn(move || {
+                for _ in 0..blocks {
+                    if tx.send(vec![127; buf_len as usize]).is_err() {
+                        break;
+                    }
+                }
+            });
+            Ok(IqStream {
+                rx,
+                dropped: Default::default(),
+                level: None,
+                _guard: Box::new(()),
+            })
+        }
     }
 }
