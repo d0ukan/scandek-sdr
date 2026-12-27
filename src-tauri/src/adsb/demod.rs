@@ -100,7 +100,15 @@ impl Demodulator {
         });
         tries.sort_by(|a, b| b.0.total_cmp(&a.0));
         for (n, (contrast, at)) in tries.into_iter().enumerate() {
-            let bytes = self.bits(at);
+            // Most of what looks like a start is noise: check the message type first.
+            let mut bytes = [0u8; 14];
+            self.bits(at, 0, &mut bytes);
+            if !message::possible(bytes[0] >> 3, n == 0 && contrast >= REPLY_CONTRAST) {
+                continue;
+            }
+            for k in 1..14 {
+                self.bits(at, k, &mut bytes);
+            }
             // Only the best fit for what an error could easily pass for.
             let trust = n == 0 && contrast >= REPLY_CONTRAST;
             if let Some(m) = message::read(&bytes, trust, known) {
@@ -111,16 +119,15 @@ impl Demodulator {
         None
     }
 
-    fn bits(&self, at: f32) -> [u8; 14] {
-        let mut out = [0u8; 14];
-        for k in 0..112 {
+    /// Reads byte `n` of the message that starts at `at`.
+    fn bits(&self, at: f32, n: usize, out: &mut [u8; 14]) {
+        for k in 8 * n..8 * n + 8 {
             let s = at + (DATA + k as f32) * US;
             let mid = self.upto(s + HALF);
             if mid - self.upto(s) > self.upto(s + US) - mid {
-                out[k / 8] |= 0x80 >> (k % 8);
+                out[n] |= 0x80 >> (k % 8);
             }
         }
-        out
     }
 }
 

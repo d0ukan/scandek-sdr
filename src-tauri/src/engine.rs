@@ -210,6 +210,8 @@ fn scan_fft(view_rate: u32, sample_rate: u32) -> SpectrumAnalyzer {
     SpectrumAnalyzer::new(SCAN_FFT * (view_rate / sample_rate).max(1) as usize)
 }
 
+/// Gain to begin with on the ADS-B frequency, tenths of a dB (or the highest below).
+const ADSB_GAIN: i32 = 720;
 /// Wide view: a signal that is gone within this time once the scanner tunes to it was only
 /// a mirror image or a spur of the receiver, which move when it is retuned.
 const SCAN_GHOST_TIME: Duration = Duration::from_millis(400);
@@ -475,6 +477,7 @@ fn run(
     let mut aprs_on = cfg.aprs;
     let mut aprs_rx: Option<crate::aprs::Receiver> = None;
     let mut adsb_rx: Option<crate::adsb::Receiver> = None;
+    let mut on_adsb = false;
     let mut ident = crate::ident::Analyzer::new(demod.if_rate(), 0.5);
     let mut ident_center = center;
     let mut ident_offset = vfo_offset;
@@ -922,11 +925,22 @@ fn run(
         if let Some(sink) = adsb {
             listening = false;
             let rx = adsb_rx.get_or_insert_with(Default::default);
+            if !on_adsb {
+                // The band is quiet between the short messages; no need to feel the way up.
+                on_adsb = true;
+                if auto_gain.is_some() {
+                    auto_gain = AutoGain::new(tuner_gains.clone(), ADSB_GAIN);
+                    let g = auto_gain.as_ref().map_or(gain_tenths, |a| a.gain());
+                    if dev.set_gain(g).is_ok() {
+                        gain_tenths = g;
+                    }
+                }
+            }
             if let Some(s) = rx.process(&iq) {
                 (sink.0)(s);
             }
         } else {
-            adsb_rx = None;
+            on_adsb = false; // the aircraft are kept for a quick return
         }
         let dec_act = decoder.as_ref().map(|d| d.activity());
         if let Some(sc) = scan.as_mut() {

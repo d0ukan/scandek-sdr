@@ -80,6 +80,7 @@ fn main() -> Result<(), String> {
     if let Some(f) = frames.last() {
         let mut sorted = f.bins_db.clone();
         sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!("gain {} (auto: {})", f.gain_tenths, f.auto_gain);
         println!(
             "spectrum dBFS: floor {:.1}  max {:.1}",
             sorted[sorted.len() / 5],

@@ -81,7 +81,7 @@ export function AircraftView({ listening, canListen, onListen, onBack, onClose }
           {list.length === 0 && (
             <p className="hint">
               {listening
-                ? "Uçak bekleniyor. Anten pencerede ya da dışarıda, dik durumdayken en iyi alır."
+                ? "Uçak bekleniyor. Anten pencerede ya da dışarıda, dik ve 7 cm boyundayken en iyi alır."
                 : "Uçakların yayınladığı konum, yükseklik ve hız burada görünür. Başlamak için ▶ Uçakları dinle'ye bas."}
             </p>
           )}

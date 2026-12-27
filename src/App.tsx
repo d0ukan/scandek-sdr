@@ -496,6 +496,8 @@ export default function App() {
     setLogOpen(false);
     setAprsOpen(false);
     setAirOpen(!airOpen);
+    // A running scan is not interrupted; there is a button for that.
+    if (!airOpen && canStart && scanState === "off" && !listeningAir) listenAir();
   };
 
   const listenAir = () => {

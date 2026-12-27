@@ -20,6 +20,9 @@ const FORGET_AFTER: Duration = Duration::from_secs(60);
 const PAIR_WINDOW: Duration = Duration::from_secs(10);
 /// A known position helps to read single reports for this long.
 const POSITION_VALID: Duration = Duration::from_secs(60);
+/// A single report is placed near the other aircraft if it ends up this close, in
+/// degrees of latitude. The next place it could mean is 6 degrees off, out of range.
+const NEARBY: f64 = 2.0;
 const REPORT_EVERY: Duration = Duration::from_secs(1);
 /// Messages needed before an aircraft is believed to exist.
 const MIN_MESSAGES: u32 = 2;
@@ -77,6 +80,8 @@ struct Track {
 pub struct Receiver {
     demod: Demodulator,
     tracks: HashMap<u32, Track>,
+    /// Middle of the positions so far, so roughly where the antenna is.
+    home: Option<(f64, f64)>,
     messages: u32,
     last_report: Instant,
 }
@@ -86,6 +91,7 @@ impl Default for Receiver {
         Self {
             demod: Demodulator::default(),
             tracks: HashMap::new(),
+            home: None,
             messages: 0,
             last_report: Instant::now(),
         }
@@ -163,14 +169,20 @@ impl Receiver {
             Data::Position { altitude_ft, cpr } => {
                 t.info.on_ground = false;
                 t.info.altitude_ft = altitude_ft.or(t.info.altitude_ft);
-                t.place(cpr, now);
+                if t.place(cpr, now, self.home) {
+                    let (lat, lon) = (t.info.lat.unwrap(), t.info.lon.unwrap());
+                    let h = self.home.get_or_insert((lat, lon));
+                    h.0 += 0.02 * (lat - h.0);
+                    h.1 += 0.02 * (lon - h.1);
+                }
             }
         }
     }
 }
 
 impl Track {
-    fn place(&mut self, cpr: Cpr, now: Instant) {
+    /// Works out the position; false if this report is not enough for that.
+    fn place(&mut self, cpr: Cpr, now: Instant, home: Option<(f64, f64)>) -> bool {
         self.cpr[cpr.odd as usize] = Some((cpr, now));
         let known = self
             .positioned
@@ -182,7 +194,7 @@ impl Track {
                 // Further than anything flies in the time: the old position was wrong.
                 if (p.0 - near.0).abs() > 1.0 {
                     self.positioned = None;
-                    return;
+                    return false;
                 }
                 Some(p)
             }
@@ -190,7 +202,12 @@ impl Track {
                 [Some((even, a)), Some((odd, b))] if a.max(b) - a.min(b) < PAIR_WINDOW => {
                     cpr_global(even, odd, cpr.odd)
                 }
-                _ => None,
+                // Weak aircraft rarely get two reports through in a row.
+                _ => home.and_then(|h| {
+                    let p = cpr_local(cpr, h);
+                    let east = (p.1 - h.1) * h.0.to_radians().cos();
+                    ((p.0 - h.0).hypot(east) < NEARBY).then_some(p)
+                }),
             },
         };
         if let Some((lat, lon)) = pos {
@@ -198,6 +215,7 @@ impl Track {
             self.info.lon = Some(lon);
             self.positioned = Some(now);
         }
+        pos.is_some()
     }
 }
 
@@ -257,6 +275,22 @@ mod tests {
         let b = &s.aircraft[1];
         assert_eq!(b.icao, "485020");
         assert!((b.speed_kt.unwrap() - 159.2).abs() < 0.1);
+    }
+
+    #[test]
+    fn one_report_is_enough_near_a_known_place() {
+        let mut r = Receiver::default();
+        let msg = "8D40621D58C382D690C8AC2863A7";
+        let place = |r: &mut Receiver| {
+            r.process(&on_air(&[msg, msg], 0.03));
+            r.snapshot(Instant::now()).aircraft[0].lat
+        };
+        assert_eq!(place(&mut r), None);
+        // The other side of the continent: it cannot be told which zone is meant.
+        r.home = Some((38.0, 30.0));
+        assert_eq!(place(&mut r), None);
+        r.home = Some((51.5, 5.0));
+        assert!((place(&mut r).unwrap() - 52.2572).abs() < 1e-3);
     }
 
     #[test]

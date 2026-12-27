@@ -40,6 +40,11 @@ pub struct Cpr {
     pub lon: f64,
 }
 
+/// Whether [`read`] could do anything with a message of this type.
+pub fn possible(df: u8, trust: bool) -> bool {
+    matches!(df, 11 | 17 | 18) || (trust && matches!(df, 0 | 4 | 5 | 16 | 20 | 21))
+}
+
 /// Checks and reads a message. `trust`: received well enough to believe messages that
 /// are not fully protected against errors. `known`: address of an aircraft heard before.
 pub fn read(msg: &[u8; 14], trust: bool, known: impl Fn(u32) -> bool) -> Option<Message> {
