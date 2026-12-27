@@ -114,6 +114,8 @@ pub struct StartInfo {
     /// Tenths of a dB.
     pub gains: Vec<i32>,
     pub sample_rate: u32,
+    /// Widths of the spectrum view on offer, Hz, narrowest first.
+    pub views: Vec<u32>,
 }
 
 #[derive(Clone, Serialize)]
@@ -172,10 +174,12 @@ pub fn start(
         let _ = aprs_app.emit("aprs-packet", p);
     })));
 
-    let dev = Radio::open(args.device_index)?;
+    let mut dev = Radio::open(args.device_index)?;
     let tuner = dev.tuner_name().to_string();
     let gains = dev.tuner_gains();
     let sample_rate = config.sample_rate;
+    dev.set_sample_rate(sample_rate)?;
+    let views = dev.views();
 
     let calls_app = app.clone();
     let scan_app = app.clone();
@@ -211,6 +215,7 @@ pub fn start(
         tuner,
         gains,
         sample_rate,
+        views,
     })
 }
 
@@ -377,6 +382,15 @@ pub fn set_tuning(
     state.send(Command::SetTuning {
         center_hz,
         vfo_offset_hz,
+    })
+}
+
+/// Shows `width_hz` of spectrum (one of `StartInfo::views`) around `center_hz`.
+#[tauri::command]
+pub fn set_view(state: State<'_, AppState>, width_hz: u32, center_hz: u32) -> Result<(), String> {
+    state.send(Command::SetView {
+        width_hz,
+        center_hz,
     })
 }
 

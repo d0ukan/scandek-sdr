@@ -5,7 +5,7 @@
 
 use sdr_play_lib::device::{list_devices, Radio};
 use sdr_play_lib::dsp::demod::Mode;
-use sdr_play_lib::engine::{Engine, EngineConfig};
+use sdr_play_lib::engine::{Command, Engine, EngineConfig};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -50,6 +50,17 @@ fn main() -> Result<(), String> {
         }),
         Box::new(|_| {}),
     )?;
+    // SDR_VIEW=<width_hz>:<center_hz>: widen the view on the way, for receivers that can.
+    if let Ok(v) = std::env::var("SDR_VIEW") {
+        let (w, c) = v
+            .split_once(':')
+            .ok_or("SDR_VIEW: <width_hz>:<center_hz>")?;
+        std::thread::sleep(Duration::from_secs(1));
+        engine.send(Command::SetView {
+            width_hz: w.parse().unwrap(),
+            center_hz: c.parse().unwrap(),
+        })?;
+    }
     std::thread::sleep(Duration::from_secs(secs));
     drop(engine);
 
@@ -66,6 +77,15 @@ fn main() -> Result<(), String> {
             "spectrum dBFS: floor {:.1}  max {:.1}",
             sorted[sorted.len() / 5],
             sorted[sorted.len() - 1]
+        );
+        let n = f.bins_db.len();
+        let peak = (0..n).max_by(|&a, &b| f.bins_db[a].total_cmp(&f.bins_db[b]));
+        println!(
+            "view {:.4} MHz, {:.1} MHz wide, strongest at {:.4} MHz",
+            f.center_hz as f64 / 1e6,
+            f.sample_rate as f64 / 1e6,
+            (f.center_hz as f64 + (peak.unwrap() as f64 / n as f64 - 0.5) * f.sample_rate as f64)
+                / 1e6
         );
         println!(
             "channel @ {:.4} MHz ({mode:?}): {:.1} dBFS, squelch open: {}",

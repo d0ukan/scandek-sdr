@@ -85,6 +85,14 @@ pub fn occupied_width(
     in_ch.iter().filter(|&&v| v >= peak - 10.0).count() as f64 * bin_hz
 }
 
+/// Whether a harmonic of one of the receiver's own `clocks` falls on this channel.
+pub fn on_clock_harmonic(freq_hz: u32, clocks: &[u32]) -> bool {
+    clocks.iter().any(|&c| {
+        let r = freq_hz % c;
+        r.min(c - r) <= 6_250
+    })
+}
+
 /// Hop center frequencies covering `[start, end]`. Centers sit half a raster off the
 /// channel grid so the DC spike always falls between two channels.
 pub fn hop_centers(cfg: &ScanConfig, sample_rate: u32) -> Vec<u32> {
@@ -310,6 +318,18 @@ fn channel_levels(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn knows_its_own_clock_harmonics() {
+        let clocks = [10_000_000, 4_800_000];
+        for f in [160_000_000, 412_800_000, 439_993_750] {
+            assert!(on_clock_harmonic(f, &clocks), "{f}");
+        }
+        for f in [159_987_500, 446_006_250, 412_825_000] {
+            assert!(!on_clock_harmonic(f, &clocks), "{f}");
+        }
+        assert!(!on_clock_harmonic(160_000_000, &[]));
+    }
 
     fn cfg() -> ScanConfig {
         ScanConfig {

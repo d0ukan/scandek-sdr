@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { frameBus } from "../lib/frameBus";
 import { formatMHz, freqAt } from "../lib/format";
-import { panBy, resetView, subscribeView, toScreen, toSpan, view, zoomAt } from "../lib/view";
+import { canZoomOut, panBy, resetView, subscribeView, toScreen, toSpan, view, windowHz, zoomAt } from "../lib/view";
 
 interface Props {
   dbMin: number;
@@ -16,6 +16,10 @@ interface Props {
 }
 
 const NICE_STEPS = [1e3, 2e3, 5e3, 10e3, 12.5e3, 25e3, 50e3, 100e3, 200e3, 250e3, 500e3, 1e6, 2e6, 5e6];
+/** Width of the visible part: "2.4 MHz", "150 kHz". */
+const formatWidth = (hz: number) =>
+  hz <= 0 ? "–" : hz >= 1e6 ? `${(hz / 1e6).toFixed(1)} MHz` : `${Math.round(hz / 1e3)} kHz`;
+
 /** Mouse movement (px) that turns a click into a drag. */
 const DRAG_PX = 4;
 
@@ -27,9 +31,12 @@ export function Spectrum({ dbMin, dbMax, channelBw, onTune, onStepTune, hideVfo 
   const stepRef = useRef(onStepTune);
   stepRef.current = onStepTune;
   const drag = useRef<{ x: number; moved: boolean } | null>(null);
-  const [zoom, setZoom] = useState(view.zoom);
+  const [zoom, setZoom] = useState({ level: view.zoom, hz: windowHz(), out: canZoomOut() });
 
-  useEffect(() => subscribeView(() => setZoom(view.zoom)), []);
+  useEffect(
+    () => subscribeView(() => setZoom({ level: view.zoom, hz: windowHz(), out: canZoomOut() })),
+    [],
+  );
 
   useEffect(() => {
     const canvas = canvasRef.current!;
@@ -207,11 +214,11 @@ export function Spectrum({ dbMin, dbMax, channelBw, onTune, onStepTune, hideVfo 
         onDoubleClick={resetView}
       />
       <div className="zoom-ctl" title="Ctrl + tekerlek: yakınlaştır · sürükle: kaydır · çift tık: sıfırla">
-        <button className="icon" onClick={() => zoomAt(0.5, 1 / 2)} disabled={zoom <= 1}>−</button>
-        <button className="icon zoom-level" onClick={resetView} disabled={zoom <= 1}>
-          {zoom < 10 ? zoom.toFixed(1) : zoom.toFixed(0)}×
+        <button className="icon" onClick={() => zoomAt(0.5, 1 / 2)} disabled={!zoom.out}>−</button>
+        <button className="icon zoom-level" onClick={resetView} disabled={zoom.level <= 1}>
+          {formatWidth(zoom.hz)}
         </button>
-        <button className="icon" onClick={() => zoomAt(0.5, 2)} disabled={zoom >= 64}>+</button>
+        <button className="icon" onClick={() => zoomAt(0.5, 2)} disabled={zoom.level >= 64}>+</button>
       </div>
     </div>
   );

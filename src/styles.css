@@ -238,7 +238,7 @@ button:disabled { opacity: 0.5; cursor: default; }
   border-radius: 6px;
 }
 .zoom-ctl .icon { padding: 2px 8px; font-size: 14px; }
-.zoom-ctl .zoom-level { font-family: ui-monospace, Consolas, monospace; font-size: 12px; min-width: 44px; }
+.zoom-ctl .zoom-level { font-family: ui-monospace, Consolas, monospace; font-size: 12px; min-width: 72px; }
 .pane canvas.dragging { cursor: grabbing; }
 
 /* Protocol toggles (digital mode) */

@@ -93,6 +93,11 @@ pub enum Command {
         center_hz: u32,
         vfo_offset_hz: i32,
     },
+    /// Show this much spectrum (one of [`Radio::views`]) around `center_hz`.
+    SetView {
+        width_hz: u32,
+        center_hz: u32,
+    },
     SetGain(Option<i32>),
     SetPpm(i32),
     SetFftSize(usize),
@@ -193,6 +198,18 @@ const SCAN_SETTLE_BLOCKS: u32 = 2;
 /// Blocks averaged per hop measurement.
 const SCAN_MEASURE_BLOCKS: u32 = 3;
 const SCAN_FFT: usize = 8192;
+/// Samples per block of a wide view that go into the display (a multiple of every FFT size).
+const VIEW_SAMPLES: usize = 65536;
+
+/// Same resolution whatever the width of the view.
+fn scan_fft(view_rate: u32, sample_rate: u32) -> SpectrumAnalyzer {
+    SpectrumAnalyzer::new(SCAN_FFT * (view_rate / sample_rate).max(1) as usize)
+}
+
+/// Wide view: a signal that is gone within this time once the scanner tunes to it was only
+/// a mirror image or a spur of the receiver, which move when it is retuned.
+const SCAN_GHOST_TIME: Duration = Duration::from_millis(400);
+
 /// Channel width used for power measurement.
 const SCAN_CHANNEL_BW: f64 = 8_000.0;
 /// A skipped channel is ignored for this long.
@@ -250,7 +267,10 @@ struct Scanner {
     hops: Vec<u32>,
     idx: usize,
     phase: ScanPhase,
+    /// For sweeping, over the whole view.
     fft: SpectrumAnalyzer,
+    /// For a held channel, over the sample rate.
+    hold_fft: SpectrumAnalyzer,
     sweep_start: Instant,
     skip_until: HashMap<u32, Instant>,
     /// How often in a row each channel ran into the hold limit.
@@ -319,7 +339,8 @@ impl Engine {
     ) -> Result<Self, String> {
         // Automatic gain is handled by our software AGC on top of a manual tuner gain.
         let gain = cfg.gain.unwrap_or(dev.start_gain());
-        apply_settings(&mut dev, cfg.sample_rate, cfg.center_hz, cfg.ppm, gain)?;
+        let rates = (cfg.sample_rate, cfg.sample_rate);
+        apply_settings(&mut dev, rates, cfg.center_hz, cfg.ppm, gain)?;
 
         let (tx, rx) = mpsc::channel();
         let handle = std::thread::Builder::new()
@@ -354,13 +375,14 @@ impl Drop for Engine {
 
 fn apply_settings(
     dev: &mut Radio,
-    sample_rate: u32,
+    (sample_rate, view_rate): (u32, u32),
     center_hz: u32,
     ppm: i32,
     gain: i32,
 ) -> Result<(), String> {
     dev.set_sample_rate(sample_rate)?;
-    dev.set_center_freq(center_hz)?;
+    dev.set_view(view_rate)?;
+    dev.tune(center_hz)?;
     dev.set_ppm(ppm)?;
     dev.set_gain(gain)
 }
@@ -424,6 +446,10 @@ fn run(
     let mut ppm = cfg.ppm;
     let sample_rate = dev.sample_rate();
     let mut center = dev.center_freq();
+    // The view is the 2.4 MHz around `center`, unless the receiver has a wide one.
+    let (_, mut view_rate) = dev.view();
+    let clocks = dev.clocks();
+    let mut wide_iq: Vec<Complex32> = Vec::new();
     let mut vfo_offset = cfg.vfo_offset_hz;
     let tuner_gains = dev.tuner_gains();
     let mut overload = OverloadWatch::default();
@@ -579,14 +605,72 @@ fn run(
                     if let Some(a) = aux.as_mut() {
                         a.set_offset(vfo_offset as f64);
                     }
-                    if center_hz != center {
-                        dev.set_center_freq(center_hz).map(|_| {
+                    // In a wide view the listened frequency may have run into its DC spike or edge.
+                    if center_hz != center || view_rate != sample_rate {
+                        let listen = (center_hz as i64 + vfo_offset_hz as i64) as u32;
+                        dev.set_center_freq(center_hz, listen).map(|_| {
                             center = dev.center_freq();
                             spectrum.reset();
                         })
                     } else {
                         Ok(())
                     }
+                }
+                Command::SetView {
+                    width_hz,
+                    center_hz,
+                } => {
+                    // The stream has to be restarted for this. Without one the read below
+                    // fails, which is handled like a lost receiver.
+                    let listen = (center as i64 + vfo_offset as i64) as u32;
+                    let res = if width_hz == view_rate || !dev.views().contains(&width_hz) {
+                        Ok(())
+                    } else {
+                        drop(stream);
+                        view_rate = width_hz;
+                        let wide = view_rate != sample_rate;
+                        let target = match scan.as_mut() {
+                            Some(sc) => {
+                                sc.fft = scan_fft(view_rate, sample_rate);
+                                sc.hops = scanner::hop_centers(&sc.cfg, view_rate);
+                                sc.idx = 0;
+                                match sc.phase {
+                                    // Keep listening; the next hop starts the band anew.
+                                    ScanPhase::Hold { .. } => center,
+                                    _ => {
+                                        sc.phase = ScanPhase::Settle(SCAN_SETTLE_BLOCKS);
+                                        sc.hops[0]
+                                    }
+                                }
+                            }
+                            None => center_hz,
+                        };
+                        let r = dev.set_view(width_hz).and_then(|_| dev.tune(target));
+                        if r.is_ok() && scan.is_none() {
+                            if wide {
+                                // Back to the listened channel, inside the new view.
+                                let _ = dev.set_center_freq(center, listen);
+                            }
+                            vfo_offset = (listen as i64 - dev.center_freq() as i64) as i32;
+                            demod.set_offset(vfo_offset as f64);
+                            if let Some(a) = aux.as_mut() {
+                                a.set_offset(vfo_offset as f64);
+                            }
+                        }
+                        center = dev.center_freq();
+                        spectrum.reset();
+                        reported_drops = 0;
+                        let s = r.and_then(|_| dev.start_stream(READ_BYTES as u32, STREAM_QUEUE));
+                        stream = match s {
+                            Ok(s) => s,
+                            Err(e) => {
+                                on_error(format!("cannot change the view: {e}"), false);
+                                IqStream::ended()
+                            }
+                        };
+                        Ok(())
+                    };
+                    res
                 }
                 Command::SetGain(g) => {
                     auto_gain = match g {
@@ -652,14 +736,15 @@ fn run(
                     if let Some(sc) = &scan {
                         sc.end_hold(&mut on_scan);
                     }
-                    let hops = scanner::hop_centers(&cfg, sample_rate);
+                    let hops = scanner::hop_centers(&cfg, view_rate);
                     let first = hops[0];
                     scan = Some(Scanner {
                         cfg,
                         hops,
                         idx: 0,
                         phase: ScanPhase::Settle(SCAN_SETTLE_BLOCKS),
-                        fft: SpectrumAnalyzer::new(SCAN_FFT),
+                        fft: scan_fft(view_rate, sample_rate),
+                        hold_fft: SpectrumAnalyzer::new(SCAN_FFT),
                         sweep_start: Instant::now(),
                         skip_until: HashMap::new(),
                         overstays: HashMap::new(),
@@ -669,7 +754,7 @@ fn run(
                         state: "sweeping",
                         freq_hz: first,
                     });
-                    dev.set_center_freq(first).map(|_| {
+                    dev.tune(first).map(|_| {
                         center = dev.center_freq();
                         spectrum.reset();
                     })
@@ -714,7 +799,7 @@ fn run(
                             sc.noise_only.remove(&freq);
                             sc.skip_until.insert(freq, Instant::now() + SCAN_SKIP_FOR);
                             let hop = sc.advance(&mut on_scan);
-                            if dev.set_center_freq(hop).is_ok() {
+                            if dev.tune(hop).is_ok() {
                                 center = dev.center_freq();
                                 spectrum.reset();
                             }
@@ -733,7 +818,7 @@ fn run(
             }
         }
 
-        let raw = match stream.recv(Duration::from_secs(2)) {
+        let block = match stream.recv(Duration::from_secs(2)) {
             Ok(block) => block,
             Err(_) => {
                 on_error(
@@ -747,8 +832,10 @@ fn run(
                 // The old handle has to be closed before the receiver can be opened again.
                 drop(stream);
                 drop(dev);
-                let setup =
-                    |d: &mut Radio| apply_settings(d, sample_rate, center, ppm, gain_tenths);
+                let setup = |d: &mut Radio| {
+                    let rates = (sample_rate, view_rate);
+                    apply_settings(d, rates, center, ppm, gain_tenths)
+                };
                 let Some(back) = reconnect(&device_id, &rx, &mut later, setup) else {
                     return;
                 };
@@ -760,6 +847,7 @@ fn run(
                 continue;
             }
         };
+        let raw = block.iq;
         let n = raw.len();
         let dropped = stream.dropped_samples();
         if dropped > reported_drops && last_drop_report.elapsed() > Duration::from_secs(5) {
@@ -798,7 +886,23 @@ fn run(
         }
         dsp::u8_iq_to_complex(&raw[..n], &mut iq);
         dc_block.process(&mut iq);
-        spectrum.process(&iq);
+        let (view_center, _) = dev.view();
+        if block.wide.is_empty() {
+            spectrum.process(&iq);
+        } else {
+            // The display does not need every sample of a wide view; a sweep does.
+            let sweeping = scan
+                .as_ref()
+                .is_some_and(|s| matches!(s.phase, ScanPhase::Measure(_)));
+            let len = if sweeping {
+                block.wide.len()
+            } else {
+                block.wide.len().min(2 * VIEW_SAMPLES)
+            };
+            dsp::i8_iq_to_complex(&block.wide[..len], &mut wide_iq);
+            spectrum.process(&wide_iq[..wide_iq.len().min(VIEW_SAMPLES)]);
+        }
+        let is_wide = !block.wide.is_empty();
 
         // Scanner: while sweeping, blocks only feed the hop measurement (no audio).
         let mut listening = true;
@@ -816,7 +920,7 @@ fn run(
                 }
                 ScanPhase::Measure(m) => {
                     listening = false;
-                    sc.fft.process(&iq);
+                    sc.fft.process(if is_wide { &wide_iq } else { &iq });
                     if m + 1 < SCAN_MEASURE_BLOCKS {
                         sc.phase = ScanPhase::Measure(m + 1);
                     } else if let Some(bins) = sc.fft.take_db() {
@@ -825,8 +929,8 @@ fn run(
                         sc.noise_only.retain(|f, _| skip.contains_key(f));
                         let (_, mut hits) = scanner::detect(
                             &bins,
-                            center,
-                            sample_rate,
+                            view_center,
+                            view_rate,
                             &sc.cfg,
                             SCAN_CHANNEL_BW,
                             |f| lockouts.contains(&f),
@@ -838,17 +942,22 @@ fn run(
                                     .get(&h.freq_hz)
                                     .is_some_and(|l| h.above_floor_db >= l + SCAN_NOISE_RISE_DB)
                         });
-                        if dec_act.is_some() && sc.cfg.skip_carriers && !protocols.has_analog() {
-                            hits.retain(|h| {
-                                scanner::occupied_width(
+                        // Plain carriers: of no use in digital mode, and the receiver's own
+                        // clocks never are.
+                        let no_carriers =
+                            dec_act.is_some() && sc.cfg.skip_carriers && !protocols.has_analog();
+                        hits.retain(|h| {
+                            let f = h.freq_hz;
+                            let suspect = no_carriers || scanner::on_clock_harmonic(f, &clocks);
+                            !suspect
+                                || scanner::occupied_width(
                                     &bins,
-                                    center,
-                                    sample_rate,
-                                    h.freq_hz,
+                                    view_center,
+                                    view_rate,
+                                    f,
                                     SCAN_CHANNEL_BW,
                                 ) >= SCAN_MIN_DIGITAL_WIDTH_HZ
-                            });
-                        }
+                        });
                         if !hits.is_empty() {
                             on_scan(ScanEvent::Hits {
                                 hits: hits
@@ -863,6 +972,7 @@ fn run(
                         let target = if let Some(h) = hits.first() {
                             // Hold the strongest channel, tuned off DC.
                             let c = (h.freq_hz as i64 + SCAN_HOLD_OFFSET) as u32;
+                            sc.hold_fft.reset();
                             sc.phase = ScanPhase::Hold {
                                 freq: h.freq_hz,
                                 quiet_since: None,
@@ -885,7 +995,7 @@ fn run(
                             Some((hop, 0))
                         };
                         if let Some((c, held)) = target {
-                            if dev.set_center_freq(c).is_ok() {
+                            if dev.tune(c).is_ok() {
                                 center = dev.center_freq();
                                 spectrum.reset();
                                 if held != 0 {
@@ -908,7 +1018,7 @@ fn run(
                     heard,
                     act0,
                 } => {
-                    sc.fft.process(&iq);
+                    sc.hold_fft.process(&iq);
                     let heard = heard || noise.noisy() == Some(false) || dec_act != act0;
                     let hiss = noise.noisy() == Some(true)
                         && now.saturating_duration_since(last_digital) >= ANALOG_AFTER_DIGITAL;
@@ -935,7 +1045,7 @@ fn run(
                         sc.skip_until.insert(freq, now + SCAN_UNDECODED_SKIP);
                         sc.noise_only.insert(freq, level0);
                         let hop = sc.advance(&mut on_scan);
-                        if dev.set_center_freq(hop).is_ok() {
+                        if dev.tune(hop).is_ok() {
                             center = dev.center_freq();
                             spectrum.reset();
                         }
@@ -960,7 +1070,7 @@ fn run(
                             locked,
                         });
                         let hop = sc.advance(&mut on_scan);
-                        if dev.set_center_freq(hop).is_ok() {
+                        if dev.tune(hop).is_ok() {
                             center = dev.center_freq();
                             spectrum.reset();
                         }
@@ -976,13 +1086,13 @@ fn run(
                         sc.noise_only.remove(&freq);
                         sc.skip_until.insert(freq, now + skip);
                         let hop = sc.advance(&mut on_scan);
-                        if dev.set_center_freq(hop).is_ok() {
+                        if dev.tune(hop).is_ok() {
                             center = dev.center_freq();
                             spectrum.reset();
                         }
                         next = ScanPhase::Settle(SCAN_SETTLE_BLOCKS);
                     } else if measured + 1 >= SCAN_MEASURE_BLOCKS {
-                        if let Some(bins) = sc.fft.take_db() {
+                        if let Some(bins) = sc.hold_fft.take_db() {
                             let level = scanner::level_above_floor(
                                 &bins,
                                 center,
@@ -995,6 +1105,10 @@ fn run(
                                 && level.is_some_and(|l| {
                                     l >= sc.cfg.threshold_db - SCAN_HOLD_HYSTERESIS_DB
                                 });
+                            let ghost = is_wide
+                                && !active
+                                && quiet_since.is_some_and(|q| q - started < SCAN_GHOST_TIME / 2)
+                                && now - started < SCAN_GHOST_TIME;
                             let quiet = if active {
                                 None
                             } else {
@@ -1009,12 +1123,17 @@ fn run(
                                 heard,
                                 act0,
                             };
-                            if quiet.is_some_and(|q| {
-                                now - q >= Duration::from_millis(sc.cfg.hang_ms as u64)
-                            }) {
+                            if ghost {
+                                sc.skip_until.insert(freq, now + SCAN_SKIP_FOR);
+                            }
+                            if ghost
+                                || quiet.is_some_and(|q| {
+                                    now - q >= Duration::from_millis(sc.cfg.hang_ms as u64)
+                                })
+                            {
                                 sc.overstays.remove(&freq);
                                 let hop = sc.advance(&mut on_scan);
-                                if dev.set_center_freq(hop).is_ok() {
+                                if dev.tune(hop).is_ok() {
                                     center = dev.center_freq();
                                     spectrum.reset();
                                 }
@@ -1032,9 +1151,9 @@ fn run(
             if last_frame.elapsed() >= frame_interval {
                 if let Some(bins_db) = spectrum.take_db() {
                     on_frame(Frame {
-                        center_hz: center,
-                        sample_rate,
-                        vfo_offset_hz: vfo_offset,
+                        center_hz: view_center,
+                        sample_rate: view_rate,
+                        vfo_offset_hz: (center as i64 - view_center as i64) as i32 + vfo_offset,
                         channel_db: -120.0,
                         squelch_open: false,
                         gain_tenths,
@@ -1180,9 +1299,9 @@ fn run(
         if last_frame.elapsed() >= frame_interval {
             if let Some(bins_db) = spectrum.take_db() {
                 on_frame(Frame {
-                    center_hz: center,
-                    sample_rate,
-                    vfo_offset_hz: vfo_offset,
+                    center_hz: view_center,
+                    sample_rate: view_rate,
+                    vfo_offset_hz: (center as i64 - view_center as i64) as i32 + vfo_offset,
                     channel_db,
                     squelch_open: open,
                     gain_tenths,

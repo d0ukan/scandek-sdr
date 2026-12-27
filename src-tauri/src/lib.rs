@@ -26,6 +26,7 @@ pub fn run() {
             commands::start,
             commands::stop,
             commands::set_tuning,
+            commands::set_view,
             commands::set_gain,
             commands::set_ppm,
             commands::set_fft_size,

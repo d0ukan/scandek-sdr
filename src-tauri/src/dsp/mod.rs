@@ -47,6 +47,24 @@ pub fn u8_iq_to_complex(raw: &[u8], out: &mut Vec<Complex32>) {
     );
 }
 
+/// The same for signed samples (as raw bytes), without their DC part.
+pub fn i8_iq_to_complex(raw: &[u8], out: &mut Vec<Complex32>) {
+    let (mut re, mut im) = (0i64, 0i64);
+    for p in raw.chunks_exact(2) {
+        re += p[0] as i8 as i64;
+        im += p[1] as i8 as i64;
+    }
+    let n = (raw.len() / 2).max(1) as f32;
+    let (re, im) = (re as f32 / n, im as f32 / n);
+    out.clear();
+    out.extend(raw.chunks_exact(2).map(|p| {
+        Complex32::new(
+            (p[0] as i8 as f32 - re) / 127.5,
+            (p[1] as i8 as f32 - im) / 127.5,
+        )
+    }));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

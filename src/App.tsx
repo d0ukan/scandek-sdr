@@ -16,7 +16,7 @@ import * as ipc from "./lib/ipc";
 import { modeInfo } from "./lib/modes";
 import { formatMHz } from "./lib/format";
 import { usePersistent } from "./lib/persist";
-import { resetView, zoomAt } from "./lib/view";
+import { resetView, setSpans, zoomAt } from "./lib/view";
 
 const MIN_HZ = 24e6;
 const MAX_HZ = 1766e6;
@@ -286,6 +286,11 @@ export default function App() {
         (f) => frameBus.push(f),
       );
       setInfo(i);
+      setSpans(i.views, (width, viewCenter) => {
+        // The narrowest view is the received band itself, so that moves along.
+        if (width === i.views[0]) setCenterHz(viewCenter);
+        ipc.setView(width, viewCenter).catch(report);
+      });
       setRunning(true);
     } catch (e) {
       report(e);

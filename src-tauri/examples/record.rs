@@ -18,7 +18,7 @@ fn main() -> Result<(), String> {
 
     let mut dev = Radio::open_default()?;
     dev.set_sample_rate(2_400_000)?;
-    dev.set_center_freq(center)?;
+    dev.tune(center)?;
     dev.set_ppm(0)?;
     dev.set_gain(gain.unwrap_or(dev.start_gain()))?;
 
@@ -35,8 +35,8 @@ fn main() -> Result<(), String> {
         let block = stream
             .recv(Duration::from_secs(2))
             .map_err(|e| format!("stream: {e}"))?;
-        file.write_all(&block).map_err(|e| e.to_string())?;
-        total += block.len();
+        file.write_all(&block.iq).map_err(|e| e.to_string())?;
+        total += block.iq.len();
     }
     let wall = start.elapsed().as_secs_f64();
     file.flush().map_err(|e| e.to_string())?;

@@ -103,6 +103,13 @@ fn main() -> Result<(), String> {
             _ => {}
         }),
     )?;
+    // SCAN_VIEW: width of the view in Hz, for receivers that have a wide one.
+    if let Ok(v) = std::env::var("SCAN_VIEW") {
+        engine.send(Command::SetView {
+            width_hz: v.parse().unwrap(),
+            center_hz: start,
+        })?;
+    }
     engine.send(Command::StartScan(ScanConfig {
         start_hz: start,
         end_hz: end,

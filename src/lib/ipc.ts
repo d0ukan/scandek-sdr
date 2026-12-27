@@ -56,6 +56,8 @@ export interface StartInfo {
   /** Tenths of a dB. */
   gains: number[];
   sampleRate: number;
+  /** Widths of the spectrum view on offer, Hz, narrowest first. */
+  views: number[];
 }
 
 export interface Frame {
@@ -140,6 +142,7 @@ export type ScanEvent =
   | { kind: "undecoded"; freqHz: number; locked: boolean }
   | { kind: "held"; freqHz: number; durationMs: number };
 
+export const setView = (widthHz: number, centerHz: number) => invoke<void>("set_view", { widthHz, centerHz });
 export const startScan = (config: ScanConfig) => invoke<void>("start_scan", { config });
 /** Scan requested with the SDR_PLAY_SCAN environment variable, if any. */
 export const startupScan = () =>

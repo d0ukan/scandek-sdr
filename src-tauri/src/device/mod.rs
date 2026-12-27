@@ -121,6 +121,15 @@ impl Radio {
         }
     }
 
+    /// Clocks inside the receiver whose harmonics show up as carriers that are not there.
+    pub fn clocks(&self) -> Vec<u32> {
+        match self {
+            // Reference, and half the slowest sample rate of the converter.
+            Self::HackRf(d) => vec![10_000_000, 2 * d.sample_rate()],
+            _ => Vec::new(),
+        }
+    }
+
     /// Restarts the receiver as if it was unplugged, to test that reception resumes.
     pub fn reset(&self) -> Result<(), String> {
         match self {
@@ -145,10 +154,44 @@ impl Radio {
         each!(self, d => d.sample_rate(), fake => 2_400_000)
     }
 
-    pub fn set_center_freq(&mut self, hz: u32) -> Result<(), String> {
+    /// Moves the output to `hz`, where `listen_hz` is what is listened to. A wide view
+    /// stays where it is if that is inside.
+    pub fn set_center_freq(&mut self, hz: u32, listen_hz: u32) -> Result<(), String> {
+        match self {
+            Self::HackRf(d) => d.set_center_freq(hz, listen_hz),
+            _ => self.tune(hz),
+        }
+    }
+
+    /// Widths of the view on offer, narrowest (the sample rate) first.
+    pub fn views(&self) -> Vec<u32> {
+        match self {
+            Self::HackRf(d) => d.views(),
+            _ => vec![self.sample_rate()],
+        }
+    }
+
+    /// Takes effect with the next [`start_stream`](Self::start_stream); tune afterwards.
+    pub fn set_view(&mut self, width: u32) -> Result<(), String> {
+        match self {
+            Self::HackRf(d) => d.set_view(width),
+            _ => Ok(()),
+        }
+    }
+
+    /// (centre, width) of the view: what a [`Block`] shows.
+    pub fn view(&self) -> (u32, u32) {
+        match self {
+            Self::HackRf(d) => d.view(),
+            _ => (self.center_freq(), self.sample_rate()),
+        }
+    }
+
+    /// Puts both the output and the view at `hz`.
+    pub fn tune(&mut self, hz: u32) -> Result<(), String> {
         match self {
             Self::Rtl(d, _) => d.set_center_freq(hz),
-            Self::HackRf(d) => d.set_center_freq(hz),
+            Self::HackRf(d) => d.tune(hz),
             #[cfg(test)]
             Self::Fake(f) => f.tune(hz),
         }
@@ -371,14 +414,25 @@ impl RtlSdr {
 struct DevPtr(ffi::rtlsdr_dev_t);
 unsafe impl Send for DevPtr {}
 
+/// What arrived in about 14 ms.
+pub struct Block {
+    /// Interleaved unsigned 8-bit I/Q at the sample rate.
+    pub iq: Vec<u8>,
+    /// Wide view: the whole of it, interleaved *signed* 8-bit I/Q. Else empty.
+    pub wide: Vec<u8>,
+}
+
 struct AsyncCtx {
-    tx: SyncSender<Vec<u8>>,
+    tx: SyncSender<Block>,
     dropped: Arc<AtomicU64>,
 }
 
 unsafe extern "C" fn on_async_block(buf: *mut u8, len: u32, ctx: *mut c_void) {
     let ctx = &*(ctx as *const AsyncCtx);
-    let data = std::slice::from_raw_parts(buf, len as usize).to_vec();
+    let data = Block {
+        iq: std::slice::from_raw_parts(buf, len as usize).to_vec(),
+        wide: Vec::new(),
+    };
     if ctx.tx.try_send(data).is_err() {
         // Consumer fell behind: count it instead of stalling the USB transfers.
         ctx.dropped.fetch_add(len as u64 / 2, Ordering::Relaxed);
@@ -391,7 +445,7 @@ unsafe extern "C" fn on_async_block(buf: *mut u8, len: u32, ctx: *mut c_void) {
 /// queued transfers, so short processing pauses never lose samples. Dropping the
 /// stream stops it; it must be dropped before the `RtlSdr` it came from.
 pub struct IqStream {
-    rx: Receiver<Vec<u8>>,
+    rx: Receiver<Block>,
     dropped: Arc<AtomicU64>,
     /// Set when the blocks are not the converter's own samples.
     level: Option<Arc<AdcLevel>>,
@@ -423,9 +477,19 @@ struct RtlGuard {
 }
 
 impl IqStream {
-    /// Next block of interleaved u8 I/Q. `Err(Timeout)` if the device stalls,
+    /// One that has already broken off.
+    pub fn ended() -> Self {
+        Self {
+            rx: mpsc::sync_channel(0).1,
+            dropped: Default::default(),
+            level: None,
+            _guard: Box::new(()),
+        }
+    }
+
+    /// Next block. `Err(Timeout)` if the device stalls,
     /// `Err(Disconnected)` if streaming ended (e.g. device unplugged).
-    pub fn recv(&self, timeout: Duration) -> Result<Vec<u8>, RecvTimeoutError> {
+    pub fn recv(&self, timeout: Duration) -> Result<Block, RecvTimeoutError> {
         self.rx.recv_timeout(timeout)
     }
 
@@ -560,7 +624,13 @@ pub mod fake {
             let blocks = self.0.lock().unwrap().blocks;
             std::thread::spawn(move || {
                 for _ in 0..blocks {
-                    if tx.send(vec![127; buf_len as usize]).is_err() {
+                    if tx
+                        .send(Block {
+                            iq: vec![127; buf_len as usize],
+                            wide: Vec::new(),
+                        })
+                        .is_err()
+                    {
                         break;
                     }
                 }
