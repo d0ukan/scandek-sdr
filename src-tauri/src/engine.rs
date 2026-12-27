@@ -1210,9 +1210,11 @@ fn run(
         }
         let (p, mut open) = demod.process(&iq, &mut audio_buf);
         // Signal identification of the listened channel.
-        // FM hiss detection; other modes never count as noise.
+        // FM hiss detection; other modes never count as noise. AM: empty carriers.
         if demod.mode() == Mode::Nfm || (demod.mode() == Mode::Digital && protocols.has_fm()) {
             noise.push(&audio_buf, demod.audio_rate());
+        } else if demod.mode() == Mode::Am {
+            noise.push_am(&audio_buf, demod.audio_rate());
         } else {
             noise.reset();
         }

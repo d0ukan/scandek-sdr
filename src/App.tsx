@@ -418,6 +418,7 @@ export default function App() {
       return;
     }
     setSweepMs(null);
+    if (band.mode && band.mode !== mode) changeMode(band.mode);
     try {
       await ipc.setLockouts(lockouts);
       await ipc.startScan({

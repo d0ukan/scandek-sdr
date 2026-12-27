@@ -5,6 +5,8 @@ export interface Band {
   startHz: number;
   endHz: number;
   rasterHz: number;
+  /** Mode everything there uses. */
+  mode?: "am";
 }
 
 export const BANDS: Band[] = [
@@ -13,6 +15,8 @@ export const BANDS: Band[] = [
   { id: "pmr446", label: "PMR446", startHz: 446_006_250, endHz: 446_193_750, rasterHz: 12_500 },
   { id: "2m", label: "2 m amatör 144–146", startHz: 144_000_000, endHz: 146_000_000, rasterHz: 12_500 },
   { id: "vhf", label: "VHF 136–174 MHz", startHz: 136_000_000, endHz: 174_000_000, rasterHz: 12_500 },
+  // 8333 = a third of 25 kHz: covers the old and the new channels.
+  { id: "air", label: "Havacılık 118–137 (AM)", startHz: 118_000_000, endHz: 137_000_000, rasterHz: 8_333, mode: "am" },
 ];
 
 export const bandById = (id: string) => BANDS.find((b) => b.id === id) ?? BANDS[0];

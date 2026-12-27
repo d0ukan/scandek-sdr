@@ -93,6 +93,16 @@ pub fn on_clock_harmonic(freq_hz: u32, clocks: &[u32]) -> bool {
     })
 }
 
+impl ScanConfig {
+    /// Channel spacing. 8333 stands for a third of 25 kHz, the air band's narrow channels.
+    fn raster(&self) -> f64 {
+        match self.raster_hz {
+            8_333 => 25_000.0 / 3.0,
+            r => r.max(1) as f64,
+        }
+    }
+}
+
 /// Hop center frequencies covering `[start, end]`. Centers sit half a raster off the
 /// channel grid so the DC spike always falls between two channels.
 pub fn hop_centers(cfg: &ScanConfig, sample_rate: u32) -> Vec<u32> {
@@ -100,7 +110,7 @@ pub fn hop_centers(cfg: &ScanConfig, sample_rate: u32) -> Vec<u32> {
         return channel_hops(&cfg.channels, sample_rate);
     }
     let span = 2.0 * USABLE_HALF * sample_rate as f64;
-    let raster = cfg.raster_hz.max(1) as f64;
+    let raster = cfg.raster();
     // Hop spacing is a whole number of channels so the grid offset stays constant.
     let step = (span / raster).floor().max(1.0) * raster;
     let start = cfg.start_hz as f64;
@@ -176,7 +186,7 @@ pub fn detect(
     if levels.is_empty() {
         return (f32::NAN, Vec::new());
     }
-    let raster = cfg.raster_hz.max(1) as f64;
+    let raster = cfg.raster();
     let mut hits: Vec<Hit> = levels
         .iter()
         .filter(|(f, l)| *l - floor >= cfg.threshold_db && !is_locked_out(*f))
@@ -245,7 +255,7 @@ fn channel_levels(
     let bin_hz = sample_rate as f64 / n as f64;
     let lo_edge = center_hz as f64 - USABLE_HALF * sample_rate as f64;
     let hi_edge = center_hz as f64 + USABLE_HALF * sample_rate as f64;
-    let raster = cfg.raster_hz.max(1) as f64;
+    let raster = cfg.raster();
     let base = ((lo_edge - (center_hz as f64 - sample_rate as f64 / 2.0)) / bin_hz) as isize;
     // Mean linear power of the bins within the channel at `f`, skipping DC.
     let level = |f: f64| -> Option<f32> {
@@ -318,6 +328,24 @@ fn channel_levels(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn air_band_channels_stay_exact() {
+        let cfg = ScanConfig {
+            start_hz: 118_000_000,
+            end_hz: 137_000_000,
+            raster_hz: 8_333,
+            ..cfg()
+        };
+        let mut seen = Vec::new();
+        for c in hop_centers(&cfg, 2_400_000) {
+            let (_, l) = channel_levels(&vec![-90.0; 8192], c, 2_400_000, &cfg, 8_000.0);
+            seen.extend(l.iter().map(|x| x.0));
+        }
+        for f in [118_100_000, 123_600_000, 136_975_000, 132_008_333] {
+            assert!(seen.contains(&f), "{f}");
+        }
+    }
 
     #[test]
     fn knows_its_own_clock_harmonics() {

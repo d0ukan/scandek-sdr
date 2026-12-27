@@ -46,12 +46,18 @@ fn main() -> Result<(), String> {
         None => None,
     };
     let digital = std::env::var("SCAN_DIGITAL").is_ok();
+    let am = std::env::var("SCAN_AM").is_ok();
     let cfg = EngineConfig {
         on_voice,
         gain: std::env::var("SCAN_GAIN").ok().and_then(|g| g.parse().ok()),
         center_hz: start,
         // SCAN_DIGITAL=1: P25 + FM in digital mode, like the app's usual setting.
-        mode: if digital { Mode::Digital } else { Mode::Nfm },
+        // SCAN_AM=1: air band.
+        mode: match (digital, am) {
+            (true, _) => Mode::Digital,
+            (_, true) => Mode::Am,
+            _ => Mode::Nfm,
+        },
         protocols: Protocols(Protocols::P25 | Protocols::FM),
         on_ident: Some(IdentSink(Arc::new(|id| {
             println!("        {} ({})", id.label, id.family)
@@ -113,7 +119,7 @@ fn main() -> Result<(), String> {
     engine.send(Command::StartScan(ScanConfig {
         start_hz: start,
         end_hz: end,
-        raster_hz: 12_500,
+        raster_hz: if am { 8_333 } else { 12_500 },
         threshold_db: thr,
         hang_ms: 2000,
         skip_carriers: true,

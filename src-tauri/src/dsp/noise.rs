@@ -63,6 +63,14 @@ impl NoiseDetector {
         self.levels.clear();
     }
 
+    /// Feeds AM audio: only silence and steadiness mean anything there.
+    pub fn push_am(&mut self, audio: &[f32], rate: u32) {
+        // Full modulation comes out at 0.3, about half of what FM voice does.
+        let louder: Vec<f32> = audio.iter().map(|x| 2.0 * x).collect();
+        self.push(&louder, rate);
+        self.noisy = None;
+    }
+
     /// Feeds FM discriminator audio (1.0 = 5 kHz deviation).
     pub fn push(&mut self, audio: &[f32], rate: u32) {
         let k = (rate / RATE).max(1) as usize;
@@ -160,6 +168,29 @@ mod tests {
         assert!(feed(6, false));
         assert!(!feed(4, false), "too early to tell");
         assert!(!feed(6, true));
+    }
+
+    #[test]
+    fn am_carrier_without_voice_is_recognised() {
+        let run = |depth: f32| {
+            let mut d = Demodulator::new(Mode::Am, 2_400_000, 0.0);
+            let mut det = NoiseDetector::default();
+            let mut audio = Vec::new();
+            let iq: Vec<Complex32> = (0..2_400_000)
+                .map(|i| {
+                    let t = i as f32 / 2.4e6;
+                    Complex32::new(0.1 * (1.0 + depth * (t * 5_000.0).sin()), 0.0)
+                })
+                .collect();
+            for b in iq.chunks(32_768) {
+                d.process(b, &mut audio);
+                det.push_am(&audio, d.audio_rate());
+            }
+            assert_eq!(det.noisy(), None);
+            det.silent()
+        };
+        assert!(run(0.0));
+        assert!(!run(0.5));
     }
 
     #[test]
