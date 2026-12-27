@@ -114,6 +114,15 @@ fn main() -> Result<(), String> {
         channels: Vec::new(),
         max_hold_ms: max_hold * 1000,
     }))?;
+    // SCAN_RESET=1: restart a HackRF halfway, to see the scan resume.
+    if std::env::var("SCAN_RESET").is_ok() {
+        std::thread::sleep(Duration::from_secs(5));
+        println!(
+            "{:6.2}s restarting the receiver",
+            t0.elapsed().as_secs_f64()
+        );
+        engine.send(Command::ResetDevice)?;
+    }
     std::thread::sleep(Duration::from_secs(secs));
     drop(engine);
     if let Some(w) = writer {

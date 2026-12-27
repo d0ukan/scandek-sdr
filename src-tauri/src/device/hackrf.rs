@@ -15,7 +15,7 @@ use nusb::{Interface, MaybeFuture};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const VENDOR: u16 = 0x1d50;
 /// HackRF One, Jawbreaker, rad1o.
@@ -30,6 +30,7 @@ const AMP_ENABLE: u8 = 17;
 const SET_LNA_GAIN: u8 = 19;
 const SET_VGA_GAIN: u8 = 20;
 const ANTENNA_ENABLE: u8 = 23;
+const RESET: u8 = 30;
 const MODE_OFF: u16 = 0;
 const MODE_RECEIVE: u16 = 1;
 
@@ -63,6 +64,70 @@ const GAINS: [(i32, u16, u16); 16] = [
     (92, 40, 52),
 ];
 
+/// A PortaPack showing its own (Mayhem) screen. It is a serial port with a command line
+/// then, and one of the commands turns it into a plain HackRF until it is restarted.
+const PORTAPACK: u16 = 0x6018;
+/// How long the board may take to come back as a HackRF.
+const SWITCH_TIME: Duration = Duration::from_secs(12);
+
+/// Serial ports of connected PortaPacks.
+fn portapacks() -> Vec<String> {
+    let mut ports: Vec<String> = serialport::available_ports()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| {
+            matches!(&p.port_type, serialport::SerialPortType::UsbPort(u)
+                if u.vid == VENDOR && u.pid == PORTAPACK)
+        })
+        .map(|p| p.port_name)
+        .collect();
+    ports.sort();
+    ports
+}
+
+/// Tells a PortaPack to become a HackRF. It drops off the USB bus and comes back.
+fn switch_portapack(port: &str) -> Result<(), String> {
+    use std::io::Write;
+    let err = |e: &dyn std::fmt::Display| format!("PortaPack ({port}): {e}");
+    let mut p = serialport::new(port, 115_200)
+        .timeout(Duration::from_secs(1))
+        .open()
+        .map_err(|e| err(&e))?;
+    p.write_data_terminal_ready(true).map_err(|e| err(&e))?;
+    // The empty line ends anything half typed.
+    p.write_all(b"\r\nhackrf\r\n").map_err(|e| err(&e))?;
+    let _ = p.flush();
+    std::thread::sleep(Duration::from_millis(300));
+    Ok(())
+}
+
+/// Switches a PortaPack over and waits for the HackRF that appears.
+fn board_from_portapack() -> Result<nusb::DeviceInfo, String> {
+    let known: Vec<_> = boards().iter().map(|b| b.id()).collect();
+    if portapacks().is_empty() {
+        return Err("HackRF bulunamadı".into());
+    }
+    let start = Instant::now();
+    let mut asked: Option<Instant> = None;
+    let mut problem = String::new();
+    while start.elapsed() < SWITCH_TIME {
+        if let Some(b) = boards().into_iter().find(|b| !known.contains(&b.id())) {
+            return Ok(b);
+        }
+        // Again after a while: right after power-up it does not listen yet.
+        if asked.is_none_or(|t| t.elapsed() > Duration::from_secs(4)) {
+            if let Some(port) = portapacks().first() {
+                asked = Some(Instant::now());
+                problem = switch_portapack(port).err().unwrap_or_default();
+            }
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    Err(format!(
+        "PortaPack HackRF moduna geçmedi, menüsünden HackRF'i seç. {problem}"
+    ))
+}
+
 fn boards() -> Vec<nusb::DeviceInfo> {
     match nusb::list_devices().wait() {
         Ok(l) => l
@@ -72,9 +137,10 @@ fn boards() -> Vec<nusb::DeviceInfo> {
     }
 }
 
-/// Connected boards, numbered from `first_index`.
+/// Connected boards, numbered from `first_index`; PortaPacks that still have to be
+/// switched over come last.
 pub fn list(first_index: u32) -> Vec<DeviceInfo> {
-    boards()
+    let mut all: Vec<DeviceInfo> = boards()
         .iter()
         .zip(first_index..)
         .map(|(d, index)| DeviceInfo {
@@ -85,7 +151,17 @@ pub fn list(first_index: u32) -> Vec<DeviceInfo> {
             // Mostly zeros in front; the end tells boards apart.
             serial: short_serial(d.serial_number().unwrap_or_default()),
         })
-        .collect()
+        .collect();
+    for port in portapacks() {
+        all.push(DeviceInfo {
+            index: first_index + all.len() as u32,
+            name: "HackRF".into(),
+            manufacturer: String::new(),
+            product: "HackRF One (Mayhem)".into(),
+            serial: port,
+        });
+    }
+    all
 }
 
 fn short_serial(s: &str) -> String {
@@ -104,20 +180,31 @@ pub struct HackRf {
 
 impl HackRf {
     pub fn open_nth(n: usize) -> Result<Self, String> {
-        Self::open_board(boards().get(n))
+        match boards().get(n) {
+            Some(b) => Self::open_board(b),
+            None => Self::open_board(&board_from_portapack()?),
+        }
     }
 
     /// The board with this serial number, wherever it is plugged in now.
     pub fn open_serial(serial: &str) -> Result<Self, String> {
         let b = boards();
-        Self::open_board(
-            b.iter()
-                .find(|d| d.serial_number().unwrap_or_default() == serial),
-        )
+        match b
+            .iter()
+            .find(|d| d.serial_number().unwrap_or_default() == serial)
+        {
+            Some(b) => Self::open_board(b),
+            None => {
+                // Back with power, but on its own screen: found at a later try.
+                if let Some(port) = portapacks().first() {
+                    switch_portapack(port)?;
+                }
+                Err("HackRF bulunamadı".into())
+            }
+        }
     }
 
-    fn open_board(d: Option<&nusb::DeviceInfo>) -> Result<Self, String> {
-        let d = d.ok_or("HackRF bulunamadı")?;
+    fn open_board(d: &nusb::DeviceInfo) -> Result<Self, String> {
         let usb = d
             .open()
             .wait()
@@ -139,6 +226,11 @@ impl HackRf {
         h.out(ANTENNA_ENABLE, 0, 0, &[])?;
         h.out(AMP_ENABLE, 0, 0, &[])?;
         Ok(h)
+    }
+
+    /// Restarts the board, as if it was unplugged.
+    pub fn reset(&self) -> Result<(), String> {
+        self.out(RESET, 0, 0, &[])
     }
 
     pub fn serial(&self) -> &str {

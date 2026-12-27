@@ -128,7 +128,8 @@ pub fn list_devices() -> Vec<DeviceInfo> {
     device::list_devices()
 }
 
-#[tauri::command]
+// Off the main thread: switching a PortaPack over takes a few seconds.
+#[tauri::command(async)]
 pub fn start(
     app: AppHandle,
     state: State<'_, AppState>,

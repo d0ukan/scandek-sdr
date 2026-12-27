@@ -121,6 +121,14 @@ impl Radio {
         }
     }
 
+    /// Restarts the receiver as if it was unplugged, to test that reception resumes.
+    pub fn reset(&self) -> Result<(), String> {
+        match self {
+            Self::HackRf(d) => d.reset(),
+            _ => Err("only a HackRF can be restarted".into()),
+        }
+    }
+
     /// Where automatic gain starts, tenths of a dB.
     pub fn start_gain(&self) -> i32 {
         match self {

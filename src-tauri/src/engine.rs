@@ -86,6 +86,8 @@ impl Default for EngineConfig {
 
 #[derive(Debug)]
 pub enum Command {
+    /// Restarts the receiver; for testing.
+    ResetDevice,
     /// Retune hardware center and/or the VFO in one step.
     SetTuning {
         center_hz: u32,
@@ -597,6 +599,7 @@ fn run(
                         .unwrap_or(gain_tenths);
                     dev.set_gain(gain_tenths)
                 }
+                Command::ResetDevice => dev.reset(),
                 Command::SetPpm(p) => {
                     ppm = p;
                     dev.set_ppm(p)
@@ -1252,7 +1255,10 @@ mod tests {
         wait("keeps sweeping", &|| {
             sweeps.load(Ordering::Relaxed) > before
         });
-        assert!((158_000_000..=160_000_000).contains(&fake.tuned()));
+        // Not at once: it may be just being opened again, before it is tuned.
+        wait("tuned into the band", &|| {
+            (158_000_000..=160_000_000).contains(&fake.tuned())
+        });
         assert!(engine.is_running());
         assert!(messages.lock().unwrap().iter().all(|(_, fatal)| !fatal));
 
