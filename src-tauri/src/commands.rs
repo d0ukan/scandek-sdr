@@ -1,13 +1,13 @@
 //! Tauri commands exposed to the UI.
 
-use crate::calllog::{self, CallLog, CallRow, Filter, FreqRow};
+use crate::calllog::{self, CallLog, CallRow, Filter, FreqRow, RecordingRow};
 use crate::decoder::ApiEvent;
 use crate::device::{self, DeviceInfo, RtlSdr};
 use crate::dsp::demod::Mode;
 use crate::engine::{Command, Engine, EngineConfig, ScanEvent};
 use crate::scanner::ScanConfig;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{AppHandle, Emitter, State};
@@ -16,6 +16,8 @@ use tauri::{AppHandle, Emitter, State};
 pub struct AppState {
     engine: Mutex<Option<Engine>>,
     log: Mutex<Option<Arc<CallLog>>>,
+    /// Record every transmission to a WAV file.
+    record_calls: Arc<AtomicBool>,
 }
 
 impl AppState {
@@ -146,6 +148,18 @@ pub fn start(
     let ident_tx = act_tx.clone();
     let act_log = log.clone();
     std::thread::spawn(move || activity_writer(act_log, act_rx));
+    let (voice_tx, voice_rx) = std::sync::mpsc::channel();
+    let recorder = crate::recorder::Recorder::new(log.clone(), voice_dir());
+    let (rec_on, rec_app) = (state.record_calls.clone(), app.clone());
+    std::thread::spawn(move || {
+        recorder.run(voice_rx, rec_on, |message| {
+            let fatal = false;
+            let _ = rec_app.emit("engine-message", EngineMessage { message, fatal });
+        })
+    });
+    config.on_voice = Some(crate::recorder::VoiceSink(Arc::new(move |v| {
+        let _ = voice_tx.send(v);
+    })));
     config.on_ident = Some(crate::ident::IdentSink(Arc::new(move |id| {
         if id.family != "none" {
             let _ = ident_tx.send(Activity::Label(id.label.clone()));
@@ -221,6 +235,36 @@ pub fn log_query(state: State<'_, AppState>, filter: Filter) -> Result<Vec<CallR
     state.log()?.query(&filter)
 }
 
+#[tauri::command]
+pub fn set_call_recording(state: State<'_, AppState>, on: bool) {
+    state.record_calls.store(on, Ordering::Relaxed);
+}
+
+#[tauri::command]
+pub fn recordings_query(
+    state: State<'_, AppState>,
+    filter: Filter,
+) -> Result<Vec<RecordingRow>, String> {
+    state.log()?.recordings(&filter)
+}
+
+/// The WAV file of one recorded transmission.
+#[tauri::command]
+pub fn recording_audio(
+    state: State<'_, AppState>,
+    id: i64,
+) -> Result<tauri::ipc::Response, String> {
+    let path = voice_dir().join(state.log()?.recording_path(id)?);
+    std::fs::read(&path)
+        .map(tauri::ipc::Response::new)
+        .map_err(|_| format!("Ses dosyası bulunamadı: {}", path.display()))
+}
+
+#[tauri::command]
+pub fn open_voice_dir() -> Result<(), String> {
+    open_folder(voice_dir())
+}
+
 /// Per-frequency totals of scanner activity and calls.
 #[tauri::command]
 pub fn freq_summary(state: State<'_, AppState>, filter: Filter) -> Result<Vec<FreqRow>, String> {
@@ -268,6 +312,11 @@ pub fn open_log_dir() -> Result<(), String> {
 #[tauri::command]
 pub fn open_recordings_dir() -> Result<(), String> {
     open_folder(recordings_dir())
+}
+
+/// Recorded transmissions, one folder per day.
+fn voice_dir() -> std::path::PathBuf {
+    recordings_dir().join("ses")
 }
 
 fn recordings_dir() -> std::path::PathBuf {

@@ -103,6 +103,7 @@ export default function App() {
   const [lockouts, setLockoutsState] = usePersistent<number[]>("lockouts", []);
   const [scanThreshold, setScanThreshold] = usePersistent("scanThresholdDb", 10);
   const [undecoded, setUndecoded] = usePersistent<ipc.Undecoded>("scanUndecoded", "skip");
+  const [recordCalls, setRecordCalls] = usePersistent("recordCalls", true);
   const [maxHoldS, setMaxHoldS] = usePersistent("scanMaxHoldS", 60);
   const [skipCarriers, setSkipCarriers] = usePersistent("scanSkipCarriers", true);
   const [protocols, setProtocolsState] = usePersistent<ipc.Protocol[]>("protocols", DEFAULT_PROTOCOLS);
@@ -152,6 +153,10 @@ export default function App() {
   }, []);
 
   const report = (e: unknown) => setMessage(String(e));
+
+  useEffect(() => {
+    ipc.setCallRecording(recordCalls).catch(report);
+  }, [recordCalls]);
 
   const refreshDevices = useCallback(() => {
     ipc.listDevices().then(setDevices).catch(report);
@@ -635,6 +640,9 @@ export default function App() {
                   setFftSizeState(n);
                   whenRunning(() => ipc.setFftSize(n));
                 }}
+                recordCalls={recordCalls}
+                onRecordCalls={setRecordCalls}
+                onOpenVoiceDir={() => ipc.openVoiceDir().catch(report)}
                 maxHoldS={maxHoldS}
                 onMaxHold={setMaxHoldS}
                 undecoded={undecoded}

@@ -184,7 +184,26 @@ export interface CallRow {
   count: number;
   /** Start of the newest merged transmission. */
   lastMs: number;
+  /** Recording ids of this call, oldest first. */
+  audio: number[];
 }
+
+/** One recorded transmission. */
+export interface RecordingRow {
+  id: number;
+  startMs: number;
+  durationMs: number;
+  freqHz: number;
+  /** Digital protocol, "FM" or "AM". */
+  protocol: string;
+  talkgroup: string;
+  source: string;
+}
+export const recordingsQuery = (filter: LogFilter) => invoke<RecordingRow[]>("recordings_query", { filter });
+/** WAV file contents. */
+export const recordingAudio = (id: number) => invoke<ArrayBuffer>("recording_audio", { id });
+export const setCallRecording = (on: boolean) => invoke<void>("set_call_recording", { on });
+export const openVoiceDir = () => invoke<void>("open_voice_dir");
 
 export interface LogFilter {
   fromMs?: number;

@@ -53,6 +53,9 @@ pub struct EngineConfig {
     /// Signal identification results for the listened channel.
     #[serde(skip)]
     pub on_ident: Option<crate::ident::IdentSink>,
+    /// Audible voice at 8 kHz, for the call recorder.
+    #[serde(skip)]
+    pub on_voice: Option<crate::recorder::VoiceSink>,
 }
 
 impl Default for EngineConfig {
@@ -74,6 +77,7 @@ impl Default for EngineConfig {
             aprs: true,
             on_aprs: None,
             on_ident: None,
+            on_voice: None,
         }
     }
 }
@@ -935,6 +939,9 @@ fn run(
         }
         // Smooth the meter a little so it is readable.
         channel_db = 0.7 * channel_db + 0.3 * p;
+        let listen_hz = (center as i64 + vfo_offset as i64) as u32;
+        // Without a squelch, analog audio only has a start and an end while scanning.
+        let analog_over = open && (squelch_db.is_some() || scan.is_some());
         if let Some(d) = decoder.as_mut() {
             d.feed(&audio_buf);
             d.take_audio(&mut decoded);
@@ -964,6 +971,21 @@ fn run(
                         .map(|c| c.iter().sum::<f32>() / c.len() as f32),
                 );
             }
+            if let Some(sink) = &cfg.on_voice {
+                if analog && analog_over {
+                    (sink.0)(crate::recorder::Voice {
+                        freq_hz: listen_hz,
+                        kind: if protocols.am_only() { "AM" } else { "FM" },
+                        samples: analog8k.clone(),
+                    });
+                } else if !analog && !decoded.is_empty() {
+                    (sink.0)(crate::recorder::Voice {
+                        freq_hz: listen_hz,
+                        kind: "",
+                        samples: decoded.clone(),
+                    });
+                }
+            }
             if let Some(a) = audio.as_mut() {
                 a.push(if analog { &analog8k } else { &decoded });
             }
@@ -972,8 +994,26 @@ fn run(
                 decoder = None;
                 on_event(ApiEvent::Calls(Vec::new()));
             }
-        } else if let Some(a) = audio.as_mut() {
-            a.push(&audio_buf);
+        } else {
+            let kind = match demod.mode() {
+                Mode::Nfm => "FM",
+                Mode::Am => "AM",
+                _ => "",
+            };
+            if let (Some(sink), true) = (&cfg.on_voice, analog_over && !kind.is_empty()) {
+                let k = (demod.audio_rate() / crate::recorder::RATE).max(1) as usize;
+                (sink.0)(crate::recorder::Voice {
+                    freq_hz: listen_hz,
+                    kind,
+                    samples: audio_buf
+                        .chunks(k)
+                        .map(|c| c.iter().sum::<f32>() / c.len() as f32)
+                        .collect(),
+                });
+            }
+            if let Some(a) = audio.as_mut() {
+                a.push(&audio_buf);
+            }
         }
 
         if last_frame.elapsed() >= frame_interval {

@@ -22,6 +22,7 @@ Tauri 2 (Rust + React/TypeScript) ile yazıldı. Dijital ses çözümü için [d
   - Kayıtlar filtrelenebilir, art arda gelen aynı çağrılar tek satırda birleşir.
   - Frekans özeti: taramanın hangi frekansta kaç defa, ne kadar süre, ne tür yayın bulduğu. Gece boyu tarama için uygundur; alıcı çalışırken bilgisayar uykuya geçmez.
   - CSV olarak Excel'e aktarılabilir.
+- **Konuşma kaydı:** Her konuşma ayrı bir WAV dosyası olur ve log ekranında ▶ ile dinlenir. Ayarlar → Kayıtlar'dan kapatılabilir. 380–400 MHz (kamu güvenliği bandı) kaydedilmez.
 - **Ham sinyal (I/Q) kaydı:** İnceleme ve test için.
 - **Spektrum ve şelale:** Yakınlaştırma, kaydırma ve otomatik renk aralığı. Log, APRS ve Ayarlar ekranları şelalenin yerinde açılır; spektrum görünür kalır.
 
@@ -69,6 +70,7 @@ cargo test
 | --- | --- | --- |
 | Çağrı / APRS kaydı | `logs/calls.db` | `SDR_PLAY_LOG_DIR` |
 | Ham I/Q kayıtları | `recordings/` | `SDR_PLAY_REC_DIR` |
+| Konuşma kayıtları | `recordings/ses/<gün>/` | `SDR_PLAY_REC_DIR` |
 
 ## Klavye kısayolları
 

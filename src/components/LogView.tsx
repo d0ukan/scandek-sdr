@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import * as ipc from "../lib/ipc";
-import type { CallRow, FreqRow } from "../lib/ipc";
+import type { CallRow, FreqRow, RecordingRow } from "../lib/ipc";
 import { formatMHz } from "../lib/format";
 import { usePersistent } from "../lib/persist";
 import { protoName } from "./SidePanel";
@@ -22,6 +22,8 @@ const PROTOS = [
   { id: "YSF", label: "YSF" },
   { id: "dPMR", label: "dPMR" },
   { id: "M17", label: "M17" },
+  { id: "FM", label: "FM" },
+  { id: "AM", label: "AM" },
 ];
 
 function fromMs(r: RangeId): number {
@@ -49,6 +51,14 @@ const when = (ms: number) => {
   return today ? time : `${d.toLocaleDateString("tr-TR")} ${time}`;
 };
 
+type View = "calls" | "audio" | "freqs";
+
+/** Recordings to play one after the other. */
+interface Playing {
+  ids: number[];
+  title: string;
+}
+
 interface Props {
   onClose: () => void;
   onTune: (hz: number) => void;
@@ -61,7 +71,10 @@ export function LogView({ onClose, onTune }: Props) {
   const [range, setRange] = useState<RangeId>("24h");
   const [rows, setRows] = useState<CallRow[]>([]);
   const [freqs, setFreqs] = useState<FreqRow[]>([]);
-  const [byFreq, setByFreq] = usePersistent("logByFreq", false);
+  const [recs, setRecs] = useState<RecordingRow[]>([]);
+  const [playing, setPlaying] = useState<Playing | null>(null);
+  const [view, setView] = usePersistent<View>("logView", "calls");
+  const byFreq = view === "freqs";
   const [note, setNote] = useState("");
   const [group, setGroup] = usePersistent("logGroup", true);
 
@@ -72,7 +85,9 @@ export function LogView({ onClose, onTune }: Props) {
     const load = () =>
       (byFreq
         ? ipc.freqSummary(filter()).then((r) => alive && setFreqs(r))
-        : ipc.logQuery(filter()).then((r) => alive && setRows(r))
+        : view === "audio"
+          ? ipc.recordingsQuery(filter()).then((r) => alive && setRecs(r))
+          : ipc.logQuery(filter()).then((r) => alive && setRows(r))
       )
         .catch((e) => alive && setNote(String(e)));
     load();
@@ -82,7 +97,7 @@ export function LogView({ onClose, onTune }: Props) {
       clearInterval(t);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [text, protocol, range, group, byFreq]);
+  }, [text, protocol, range, group, view]);
 
   const exportCsv = async () => {
     try {
@@ -97,12 +112,19 @@ export function LogView({ onClose, onTune }: Props) {
     <div className="logview">
       <div className="log-bar">
         <div className="log-tabs">
-          <button className={byFreq ? "pchip" : "pchip on"} onClick={() => setByFreq(false)}>
+          <button className={view === "calls" ? "pchip on" : "pchip"} onClick={() => setView("calls")}>
             Çağrılar
           </button>
           <button
+            className={view === "audio" ? "pchip on" : "pchip"}
+            onClick={() => setView("audio")}
+            title="Kaydedilen bütün konuşmalar, FM ve AM dahil"
+          >
+            Ses kayıtları
+          </button>
+          <button
             className={byFreq ? "pchip on" : "pchip"}
-            onClick={() => setByFreq(true)}
+            onClick={() => setView("freqs")}
             title="Tarama boyunca hangi frekansta kaç defa yayın bulundu"
           >
             Frekans özeti
@@ -127,18 +149,20 @@ export function LogView({ onClose, onTune }: Props) {
             <option key={r.id} value={r.id}>{r.label}</option>
           ))}
         </select>
-        {!byFreq && (
+        {view === "calls" && (
           <label className="log-group" title="Aynı frekans, kişi ve erişim kodundaki art arda konuşmaları tek satırda topla">
             <input type="checkbox" checked={group} onChange={(e) => setGroup(e.target.checked)} />
             Birleştir
           </label>
         )}
-        <span className="muted">{byFreq ? `${freqs.length} frekans` : `${rows.length} satır`}</span>
+        <span className="muted">{byFreq ? `${freqs.length} frekans` : `${view === "audio" ? recs.length : rows.length} satır`}</span>
         <span style={{ flex: 1 }} />
-        <button className="btn" onClick={exportCsv} title="Filtrelenmiş kayıtları Excel'de açılabilir dosyaya yaz">
-          CSV'ye aktar
-        </button>
-        <button className="btn" onClick={() => ipc.openLogDir().catch((e) => setNote(String(e)))}>
+        {view !== "audio" && (
+          <button className="btn" onClick={exportCsv} title="Filtrelenmiş kayıtları Excel'de açılabilir dosyaya yaz">
+            CSV'ye aktar
+          </button>
+        )}
+        <button className="btn" onClick={() => (view === "audio" ? ipc.openVoiceDir() : ipc.openLogDir()).catch((e) => setNote(String(e)))}>
           Klasörü aç
         </button>
         <button className="icon log-close" onClick={onClose} title="Kapat (Esc)">✕</button>
@@ -150,11 +174,14 @@ export function LogView({ onClose, onTune }: Props) {
       )}
       {byFreq ? (
         <FreqTable rows={freqs} onTune={onTune} />
+      ) : view === "audio" ? (
+        <RecordingTable rows={recs} playing={playing} onPlay={setPlaying} onTune={onTune} />
       ) : (
       <div className="log-table-wrap">
         <table className="log-table">
           <thead>
             <tr>
+              <th></th>
               <th>Zaman</th>
               <th>Adet</th>
               <th>Frekans</th>
@@ -171,6 +198,16 @@ export function LogView({ onClose, onTune }: Props) {
           <tbody>
             {rows.map((r) => (
               <tr key={r.id} className={r.active ? "live" : undefined} onClick={() => onTune(r.freqHz)} title="Bu frekansa git">
+                <td>
+                  {r.audio.length > 0 && (
+                    <PlayButton
+                      ids={r.audio}
+                      title={`${formatMHz(r.freqHz, 5)} · ${protoName(r.protocol)} · TG ${r.talkgroup || "?"} · ${when(r.lastMs)}`}
+                      playing={playing}
+                      onPlay={setPlaying}
+                    />
+                  )}
+                </td>
                 <td className="mono" title={r.count > 1 ? `İlk: ${when(r.startMs)}` : undefined}>
                   {when(r.lastMs)}
                 </td>
@@ -193,6 +230,114 @@ export function LogView({ onClose, onTune }: Props) {
         </table>
         {rows.length === 0 && <p className="hint log-empty">Bu filtreyle kayıt yok. Dijital modda çözülen her çağrı burada saklanır.</p>}
       </div>
+      )}
+      {playing && <Player key={playing.ids.join()} item={playing} onClose={() => setPlaying(null)} />}
+    </div>
+  );
+}
+
+function PlayButton(p: Playing & { playing: Playing | null; onPlay: (x: Playing | null) => void }) {
+  const on = p.playing?.ids.join() === p.ids.join();
+  return (
+    <button
+      className={on ? "icon play on" : "icon play"}
+      onClick={(e) => {
+        e.stopPropagation(); // the row itself tunes to the frequency
+        p.onPlay(on ? null : { ids: p.ids, title: p.title });
+      }}
+      title={on ? "Durdur" : p.ids.length > 1 ? `Dinle (${p.ids.length} konuşma, sırayla)` : "Dinle"}
+    >
+      {on ? "■" : "▶"}
+    </button>
+  );
+}
+
+/** Plays the recordings of one row back to back. */
+function Player({ item, onClose }: { item: Playing; onClose: () => void }) {
+  const [i, setI] = useState(0);
+  const [url, setUrl] = useState<string | null>(null);
+  const [error, setError] = useState("");
+  const id = item.ids[i];
+  useEffect(() => {
+    let alive = true;
+    let made: string | null = null;
+    ipc
+      .recordingAudio(id)
+      .then((buf) => {
+        if (!alive) return;
+        made = URL.createObjectURL(new Blob([buf], { type: "audio/wav" }));
+        setError("");
+        setUrl(made);
+      })
+      .catch((e) => alive && setError(String(e)));
+    return () => {
+      alive = false;
+      if (made) URL.revokeObjectURL(made);
+    };
+  }, [id]);
+  return (
+    <div className="player">
+      <span className="mono">{item.title}</span>
+      {item.ids.length > 1 && <span className="muted">{i + 1} / {item.ids.length}</span>}
+      {error ? (
+        <span className="enc">{error}</span>
+      ) : (
+        <audio
+          src={url ?? undefined}
+          controls
+          autoPlay
+          onEnded={() => i + 1 < item.ids.length && setI(i + 1)}
+        />
+      )}
+      <button className="icon" onClick={onClose} title="Kapat">✕</button>
+    </div>
+  );
+}
+
+/** Every recorded transmission, analog included. */
+function RecordingTable(p: {
+  rows: RecordingRow[];
+  playing: Playing | null;
+  onPlay: (x: Playing | null) => void;
+  onTune: (hz: number) => void;
+}) {
+  return (
+    <div className="log-table-wrap">
+      <table className="log-table">
+        <thead>
+          <tr>
+            <th></th>
+            <th>Zaman</th>
+            <th>Frekans</th>
+            <th>Tür</th>
+            <th>TG</th>
+            <th>ID</th>
+            <th>Süre</th>
+          </tr>
+        </thead>
+        <tbody>
+          {p.rows.map((r) => (
+            <tr key={r.id} onClick={() => p.onTune(r.freqHz)} title="Bu frekansa git">
+              <td>
+                <PlayButton
+                  ids={[r.id]}
+                  title={`${formatMHz(r.freqHz, 5)} · ${protoName(r.protocol)} · ${when(r.startMs)}`}
+                  playing={p.playing}
+                  onPlay={p.onPlay}
+                />
+              </td>
+              <td className="mono">{when(r.startMs)}</td>
+              <td className="mono">{formatMHz(r.freqHz, 5)}</td>
+              <td className="proto">{protoName(r.protocol)}</td>
+              <td>{r.talkgroup}</td>
+              <td>{r.source}</td>
+              <td className="mono">{dur(r.durationMs)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {p.rows.length === 0 && (
+        <p className="hint log-empty">Bu filtreyle ses kaydı yok. Kayıt, Ayarlar → Kayıtlar'dan açılıp kapanır.</p>
       )}
     </div>
   );

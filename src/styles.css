@@ -295,3 +295,7 @@ button:disabled { opacity: 0.5; cursor: default; }
 .icon.add { padding: 2px 5px; font-size: 13px; }
 .icon.add:hover { color: var(--accent); }
 .log-tabs { display: flex; gap: 4px; }
+.icon.play { padding: 0 6px; color: var(--accent); }
+.icon.play.on { color: var(--ok); }
+.player { display: flex; align-items: center; gap: 12px; padding: 6px 14px; background: var(--panel); border-top: 1px solid var(--border); font-size: 12px; }
+.player audio { flex: 1; height: 32px; min-width: 200px; }

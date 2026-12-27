@@ -53,7 +53,38 @@ pub struct CallRow {
     pub count: u32,
     /// Start of the newest merged transmission, unix ms.
     pub last_ms: i64,
+    /// Recordings of this call, oldest first.
+    pub audio: Vec<i64>,
 }
+
+/// A finished recording to store.
+pub struct NewRecording {
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub duration_ms: i64,
+    pub freq_hz: u32,
+    pub protocol: String,
+    pub talkgroup: String,
+    pub source: String,
+    /// Relative to the recordings folder.
+    pub path: String,
+}
+
+/// One recorded transmission, as sent to the UI.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingRow {
+    pub id: i64,
+    pub start_ms: i64,
+    pub duration_ms: i64,
+    pub freq_hz: u32,
+    pub protocol: String,
+    pub talkgroup: String,
+    pub source: String,
+}
+
+/// Decoded audio lags the call events by up to this much.
+const AUDIO_LAG_MS: i64 = 1_500;
 
 #[derive(Debug, Default, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -134,7 +165,7 @@ impl CallLog {
     }
 
     #[cfg(test)]
-    fn in_memory() -> Self {
+    pub(crate) fn in_memory() -> Self {
         Self::init(Connection::open_in_memory().unwrap()).unwrap()
     }
 
@@ -183,6 +214,18 @@ impl CallLog {
                  label TEXT NOT NULL
              );
              CREATE INDEX IF NOT EXISTS activity_end ON activity(end_ms);
+             CREATE TABLE IF NOT EXISTS recordings (
+                 id INTEGER PRIMARY KEY,
+                 start_ms INTEGER NOT NULL,
+                 end_ms INTEGER NOT NULL,
+                 duration_ms INTEGER NOT NULL,
+                 freq_hz INTEGER NOT NULL,
+                 protocol TEXT NOT NULL,
+                 talkgroup TEXT NOT NULL,
+                 source TEXT NOT NULL,
+                 path TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS recordings_freq ON recordings(freq_hz, start_ms);
              -- Calls left open by a crash or a power cut are closed at their start.
              UPDATE calls SET end_ms = start_ms WHERE end_ms IS NULL;",
         )
@@ -282,6 +325,76 @@ impl CallLog {
                 close(&conn, &o, now);
             }
         }
+    }
+
+    pub fn add_recording(&self, r: &NewRecording) -> Result<(), String> {
+        self.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO recordings (start_ms, end_ms, duration_ms, freq_hz, protocol, talkgroup, source, path)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![r.start_ms, r.end_ms, r.duration_ms, r.freq_hz, r.protocol, r.talkgroup, r.source, r.path],
+            )
+            .map(|_| ())
+            .map_err(|e| format!("cannot log recording: {e}"))
+    }
+
+    /// (protocol, talkgroup, source) of the newest call on `freq` during the given time.
+    pub fn call_at(&self, freq: u32, start: i64, end: i64) -> Option<(String, String, String)> {
+        self.conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT protocol, talkgroup, source FROM calls
+                 WHERE freq_hz = ?1 AND start_ms <= ?3 AND COALESCE(end_ms, ?3) >= ?2 - ?4
+                 ORDER BY start_ms DESC LIMIT 1",
+                params![freq, start, end, AUDIO_LAG_MS],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .ok()
+    }
+
+    /// File of a recording, relative to the recordings folder.
+    pub fn recording_path(&self, id: i64) -> Result<String, String> {
+        self.conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT path FROM recordings WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .map_err(|_| "Ses kaydı bulunamadı".to_string())
+    }
+
+    /// Recorded transmissions, newest first.
+    pub fn recordings(&self, f: &Filter) -> Result<Vec<RecordingRow>, String> {
+        let (sql, args) = where_clause(f);
+        let limit = if f.limit == 0 {
+            500
+        } else {
+            f.limit.min(10_000)
+        };
+        let conn = self.conn.lock().unwrap();
+        let mut st = conn
+            .prepare(&format!(
+                "SELECT id, start_ms, duration_ms, freq_hz, protocol, talkgroup, source
+                 FROM recordings {sql} ORDER BY start_ms DESC LIMIT {limit}"
+            ))
+            .map_err(|e| e.to_string())?;
+        let rows = st
+            .query_map(params_from_iter(args.iter()), |r| {
+                Ok(RecordingRow {
+                    id: r.get(0)?,
+                    start_ms: r.get(1)?,
+                    duration_ms: r.get(2)?,
+                    freq_hz: r.get(3)?,
+                    protocol: r.get(4)?,
+                    talkgroup: r.get(5)?,
+                    source: r.get(6)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
     }
 
     /// Channels the scanner just saw on air: (frequency, dB above the noise floor).
@@ -595,10 +708,31 @@ impl CallLog {
                     active: end.is_none(),
                     count: 1,
                     last_ms: start,
+                    audio: Vec::new(),
                 })
             })
             .map_err(|e| e.to_string())?;
-        let rows: Vec<CallRow> = rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?;
+        let mut rows: Vec<CallRow> = rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?;
+        // Digital recordings that overlap each call (the audio trails the call a little).
+        let mut st = conn
+            .prepare(
+                "SELECT id FROM recordings
+                 WHERE freq_hz = ?1 AND start_ms BETWEEN ?2 - ?5 AND ?3 + ?4 AND end_ms >= ?2
+                   AND protocol NOT IN ('FM', 'AM')
+                 ORDER BY start_ms",
+            )
+            .map_err(|e| e.to_string())?;
+        let longest = (crate::recorder::MAX_SECONDS as i64 + 60) * 1000;
+        for r in &mut rows {
+            let end = r.start_ms + r.duration_ms;
+            r.audio = st
+                .query_map(
+                    params![r.freq_hz, r.start_ms, end, AUDIO_LAG_MS, longest],
+                    |x| x.get(0),
+                )
+                .and_then(|ids| ids.collect())
+                .map_err(|e| e.to_string())?;
+        }
         Ok(if f.group { group(rows) } else { rows })
     }
 
@@ -697,6 +831,16 @@ fn group(rows: Vec<CallRow>) -> Vec<CallRow> {
                 g.start_ms = r.start_ms;
                 g.duration_ms += r.duration_ms;
                 g.count += r.count;
+                // Older audio goes first; overs close together can share a file.
+                let mut audio = r.audio;
+                audio.extend(
+                    g.audio
+                        .iter()
+                        .filter(|i| !audio.contains(i))
+                        .copied()
+                        .collect::<Vec<_>>(),
+                );
+                g.audio = audio;
                 g.ber_pct = ber;
                 g.encrypted |= r.encrypted;
                 g.emergency |= r.emergency;
@@ -722,7 +866,7 @@ fn csv(s: &str) -> String {
 }
 
 /// "2026-11-30 22:41:05" in local time (via SQLite, which knows the time zone).
-fn local_time(ms: i64) -> String {
+pub fn local_time(ms: i64) -> String {
     Connection::open_in_memory()
         .and_then(|c| {
             c.query_row(
@@ -804,6 +948,40 @@ mod tests {
             })
             .unwrap();
         assert!(p25.is_empty());
+    }
+
+    #[test]
+    fn calls_carry_their_recordings() {
+        let log = CallLog::in_memory();
+        log.on_calls(&[call(1, "1", "2001", true)], 433_500_000);
+        log.close_all();
+        let start = log.query(&Filter::default()).unwrap()[0].start_ms;
+        let rec = |freq_hz, start_ms, protocol: &str| NewRecording {
+            start_ms,
+            end_ms: start_ms + 4_000,
+            duration_ms: 4_000,
+            freq_hz,
+            protocol: protocol.into(),
+            talkgroup: "1".into(),
+            source: "2001".into(),
+            path: "x.wav".into(),
+        };
+        for r in [
+            rec(433_500_000, start + 600, "DMR"),
+            rec(433_500_000, start + 60_000, "DMR"),
+            rec(433_500_000, start, "FM"),
+            rec(446_000_000, start, "DMR"),
+        ] {
+            log.add_recording(&r).unwrap();
+        }
+        assert_eq!(log.query(&Filter::default()).unwrap()[0].audio, vec![1]);
+        assert_eq!(
+            log.call_at(433_500_000, start + 600, start + 4_600)
+                .unwrap()
+                .1,
+            "1"
+        );
+        assert_eq!(log.recordings(&Filter::default()).unwrap().len(), 4);
     }
 
     #[test]

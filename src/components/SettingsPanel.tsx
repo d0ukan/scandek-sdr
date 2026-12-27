@@ -60,6 +60,9 @@ interface Props {
   onScanThreshold: (db: number) => void;
   undecoded: Undecoded;
   onUndecoded: (u: Undecoded) => void;
+  recordCalls: boolean;
+  onRecordCalls: (on: boolean) => void;
+  onOpenVoiceDir: () => void;
   maxHoldS: number;
   onMaxHold: (s: number) => void;
   skipCarriers: boolean;
@@ -168,6 +171,14 @@ export function SettingsPanel(p: Props) {
             <Row label="Çağrı kaydı">
               <button className="btn" onClick={p.onOpenLogDir}>Klasörü aç</button>
               <small>logs/calls.db · CSV dosyaları da buraya yazılır</small>
+            </Row>
+            <Row label="Konuşmaları kaydet">
+              <input type="checkbox" checked={p.recordCalls} onChange={(e) => p.onRecordCalls(e.target.checked)} />
+              <small>Her konuşma ayrı ses dosyası olur; 1 saat konuşma ≈ 58 MB</small>
+            </Row>
+            <Row label="Ses kayıtları">
+              <button className="btn" onClick={p.onOpenVoiceDir}>Klasörü aç</button>
+              <small>recordings/ses/ · her gün ayrı klasör</small>
             </Row>
             <Row label="Ham sinyal (IQ)">
               <button className="btn" onClick={p.onOpenRecDir}>Klasörü aç</button>

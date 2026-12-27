@@ -6,6 +6,7 @@ pub mod device;
 pub mod dsp;
 pub mod engine;
 pub mod ident;
+pub mod recorder;
 pub mod scanner;
 
 mod commands;
@@ -37,6 +38,10 @@ pub fn run() {
             commands::set_scan_threshold,
             commands::set_protocols,
             commands::log_query,
+            commands::set_call_recording,
+            commands::recordings_query,
+            commands::recording_audio,
+            commands::open_voice_dir,
             commands::freq_summary,
             commands::aprs_query,
             commands::set_aprs,

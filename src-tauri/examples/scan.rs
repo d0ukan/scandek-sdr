@@ -1,11 +1,14 @@
 //! Headless scanner test:
-//!   cargo run --example scan -- <start_hz> <end_hz> [seconds] [threshold_db] [max_hold_s]
+//!   cargo run --example scan -- <start_hz> <end_hz> [seconds] [threshold_db] [max_hold_s] [record_dir]
 //! Sweeps the band with the engine's scanner and prints hits, holds and sweep times.
 
+use sdr_play_lib::calllog::CallLog;
 use sdr_play_lib::device::RtlSdr;
 use sdr_play_lib::dsp::demod::Mode;
 use sdr_play_lib::engine::{Command, Engine, EngineConfig, ScanEvent};
+use sdr_play_lib::recorder::{Recorder, VoiceSink};
 use sdr_play_lib::scanner::ScanConfig;
+use std::sync::Arc;
 use std::time::Duration;
 
 fn main() -> Result<(), String> {
@@ -25,7 +28,23 @@ fn main() -> Result<(), String> {
     let max_hold: u32 = a.get(4).map(|s| s.parse().unwrap()).unwrap_or(0);
 
     let dev = RtlSdr::open(0)?;
+    let mut writer = None;
+    let on_voice = match a.get(5).map(std::path::PathBuf::from) {
+        Some(dir) => {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let log = Arc::new(CallLog::open(&dir.join("calls.db"))?);
+            let rec = Recorder::new(log, dir);
+            writer = Some(std::thread::spawn(move || {
+                rec.run(rx, Arc::new(true.into()), |e| eprintln!("error: {e}"))
+            }));
+            Some(VoiceSink(Arc::new(move |v| {
+                let _ = tx.send(v);
+            })))
+        }
+        None => None,
+    };
     let cfg = EngineConfig {
+        on_voice,
         center_hz: start,
         mode: Mode::Nfm,
         audio: false,
@@ -81,5 +100,9 @@ fn main() -> Result<(), String> {
         max_hold_ms: max_hold * 1000,
     }))?;
     std::thread::sleep(Duration::from_secs(secs));
+    drop(engine);
+    if let Some(w) = writer {
+        let _ = w.join();
+    }
     Ok(())
 }
