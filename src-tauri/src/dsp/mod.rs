@@ -6,6 +6,7 @@ pub mod filter;
 pub mod nco;
 pub mod noise;
 pub mod spectrum;
+pub mod tx;
 
 pub use rustfft::num_complex::Complex32;
 

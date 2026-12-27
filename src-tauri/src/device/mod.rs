@@ -1,7 +1,7 @@
 //! SDR receivers: RTL-SDR (safe wrapper around librtlsdr) and HackRF One.
 
 mod ffi;
-mod hackrf;
+pub mod hackrf;
 
 use hackrf::HackRf;
 

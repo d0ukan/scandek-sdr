@@ -1,5 +1,5 @@
-//! HackRF One receive support over plain USB (no libhackrf needed). Receive only:
-//! nothing in here can switch the board to transmit.
+//! HackRF One support over plain USB (no libhackrf needed): receive, and a narrow-band
+//! FM transmitter ([`HackRf::start_tx`]) for bench use into a dummy load.
 //!
 //! The rest of the app works on 8-bit unsigned I/Q at 2.4 MS/s, so the board runs four
 //! times faster and [`Downsampler`] brings the stream to the same format:
@@ -13,7 +13,7 @@
 use super::{AdcLevel, Block, DeviceInfo, IqStream};
 use crate::dsp::filter::lowpass;
 use crate::dsp::Complex32;
-use nusb::transfer::{Bulk, ControlIn, ControlOut, ControlType, In, Recipient};
+use nusb::transfer::{Bulk, ControlIn, ControlOut, ControlType, In, Out, Recipient};
 use nusb::{Interface, MaybeFuture};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
@@ -32,12 +32,15 @@ const SET_FREQ: u8 = 16;
 const AMP_ENABLE: u8 = 17;
 const SET_LNA_GAIN: u8 = 19;
 const SET_VGA_GAIN: u8 = 20;
+const SET_TXVGA_GAIN: u8 = 21;
 const ANTENNA_ENABLE: u8 = 23;
 const RESET: u8 = 30;
 const MODE_OFF: u16 = 0;
 const MODE_RECEIVE: u16 = 1;
+const MODE_TRANSMIT: u16 = 2;
 
 const RX_ENDPOINT: u8 = 0x81;
+const TX_ENDPOINT: u8 = 0x02;
 const TRANSFERS: usize = 4;
 const TIMEOUT: Duration = Duration::from_millis(500);
 
@@ -449,6 +452,118 @@ impl HackRf {
                 handle: Some(handle),
             }),
         })
+    }
+
+    /// TX VGA gain, 0-47 dB (coarser steps on the board). Low keeps the output clean.
+    pub fn set_tx_gain(&self, db: u32) -> Result<(), String> {
+        self.gain_request(SET_TXVGA_GAIN, db.min(47) as u16)
+    }
+
+    /// Transmits narrow-band FM at `freq_hz`. `fill` is called on a background thread to
+    /// provide each block of interleaved signed-8-bit I/Q (it must fill the whole slice);
+    /// dropping the returned [`TxStream`] stops the transmitter. The board is half duplex,
+    /// so any receive stream must be stopped first.
+    ///
+    /// Only the on-board amplifier chain is used (the extra RF amp stays off). Meant for a
+    /// 50 Ω dummy load; transmitting needs the right authorisation and a legal frequency.
+    pub fn start_tx(
+        &mut self,
+        freq_hz: u32,
+        rate: u32,
+        tx_gain_db: u32,
+        mut fill: impl FnMut(&mut [u8]) + Send + 'static,
+    ) -> Result<TxStream, String> {
+        // Board exactly on the frequency, baseband at DC (no receive offset trick).
+        self.rate = rate;
+        self.view = rate;
+        let mut data = [0u8; 8];
+        data[..4].copy_from_slice(&rate.to_le_bytes());
+        data[4..].copy_from_slice(&1u32.to_le_bytes());
+        self.out(SAMPLE_RATE_SET, 0, 0, &data)?;
+        let bw = 1_750_000u32;
+        self.out(
+            BASEBAND_FILTER_SET,
+            (bw & 0xffff) as u16,
+            (bw >> 16) as u16,
+            &[],
+        )?;
+        let lo = board_freq(freq_hz, 0, self.ppm).ok_or("HackRF 1 MHz altına inemez")?;
+        let mut f = [0u8; 8];
+        f[..4].copy_from_slice(&((lo / 1_000_000) as u32).to_le_bytes());
+        f[4..].copy_from_slice(&((lo % 1_000_000) as u32).to_le_bytes());
+        self.out(SET_FREQ, 0, 0, &f)?;
+        self.center = freq_hz;
+        self.view_center = freq_hz;
+        self.out(AMP_ENABLE, 0, 0, &[])?;
+        self.out(ANTENNA_ENABLE, 0, 0, &[])?;
+        self.set_tx_gain(tx_gain_db)?;
+
+        let mut ep = self
+            .usb
+            .endpoint::<Bulk, Out>(TX_ENDPOINT)
+            .map_err(|e| format!("HackRF TX: {e}"))?;
+        self.out(SET_TRANSCEIVER_MODE, MODE_TRANSMIT, 0, &[])?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let iface = self.usb.clone();
+        // ~20 ms of I/Q per block (two bytes a sample at the board rate).
+        let chunk = (rate as usize / 50) * 2;
+        let handle = std::thread::Builder::new()
+            .name("hackrf-tx".into())
+            .spawn(move || {
+                let mut scratch = vec![0u8; chunk];
+                for _ in 0..TRANSFERS {
+                    fill(&mut scratch);
+                    let mut b = ep.allocate(chunk);
+                    b.extend_from_slice(&scratch);
+                    ep.submit(b);
+                }
+                while !stopped.load(Ordering::Relaxed) {
+                    let Some(done) = ep.wait_next_complete(Duration::from_millis(200)) else {
+                        continue;
+                    };
+                    if done.status.is_err() {
+                        break;
+                    }
+                    let mut b = done.buffer;
+                    b.clear();
+                    fill(&mut scratch);
+                    b.extend_from_slice(&scratch);
+                    ep.submit(b);
+                }
+                ep.cancel_all();
+                while ep.pending() > 0 && ep.wait_next_complete(TIMEOUT).is_some() {}
+                // Stop transmitting the moment the button is let go.
+                let c = ControlOut {
+                    control_type: ControlType::Vendor,
+                    recipient: Recipient::Device,
+                    request: SET_TRANSCEIVER_MODE,
+                    value: MODE_OFF,
+                    index: 0,
+                    data: &[],
+                };
+                let _ = iface.control_out(c, TIMEOUT).wait();
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(TxStream {
+            stop,
+            handle: Some(handle),
+        })
+    }
+}
+
+/// Transmitting; dropping it stops the carrier and frees the board.
+pub struct TxStream {
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Drop for TxStream {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
     }
 }
 

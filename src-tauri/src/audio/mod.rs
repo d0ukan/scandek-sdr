@@ -99,6 +99,73 @@ impl AudioOut {
     }
 }
 
+/// Microphone capture. Like [`AudioOut`], the cpal stream is not `Send`, so this is
+/// created and kept where it is used; the callback fills a ring the caller drains.
+pub struct AudioIn {
+    _stream: cpal::Stream,
+    in_rate: u32,
+}
+
+impl AudioIn {
+    /// Opens the default input device. Returns the microphone and the ring its samples
+    /// (mono, the device's own rate) arrive in.
+    pub fn new() -> Result<(Self, HeapCons<f32>), String> {
+        let host = cpal::default_host();
+        let device = host.default_input_device().ok_or("no microphone found")?;
+        let supported = device.default_input_config().map_err(|e| e.to_string())?;
+        let format = supported.sample_format();
+        let config: cpal::StreamConfig = supported.into();
+        let in_rate = config.sample_rate;
+        // Two seconds of slack; the transmitter drains it continuously.
+        let (prod, cons) = HeapRb::<f32>::new(in_rate as usize * 2).split();
+        let stream = match format {
+            cpal::SampleFormat::F32 => build_in::<f32>(&device, config, prod),
+            cpal::SampleFormat::I16 => build_in::<i16>(&device, config, prod),
+            cpal::SampleFormat::I32 => build_in::<i32>(&device, config, prod),
+            cpal::SampleFormat::U16 => build_in::<u16>(&device, config, prod),
+            f => return Err(format!("unsupported audio sample format {f}")),
+        }?;
+        stream.play().map_err(|e| e.to_string())?;
+        Ok((
+            Self {
+                _stream: stream,
+                in_rate,
+            },
+            cons,
+        ))
+    }
+
+    pub fn rate(&self) -> u32 {
+        self.in_rate
+    }
+}
+
+fn build_in<T>(
+    device: &cpal::Device,
+    config: cpal::StreamConfig,
+    mut prod: HeapProd<f32>,
+) -> Result<cpal::Stream, String>
+where
+    T: SizedSample,
+    f32: FromSample<T>,
+{
+    let channels = config.channels as usize;
+    device
+        .build_input_stream(
+            config,
+            move |data: &[T], _: &cpal::InputCallbackInfo| {
+                // Mix every channel down to mono.
+                for frame in data.chunks(channels) {
+                    let sum: f32 = frame.iter().map(|&s| s.to_sample::<f32>()).sum();
+                    let _ = prod.try_push(sum / channels as f32);
+                }
+            },
+            |err| eprintln!("microphone stream error: {err}"),
+            None,
+        )
+        .map_err(|e| e.to_string())
+}
+
 fn build<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,

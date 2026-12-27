@@ -25,6 +25,7 @@ Tauri 2 (Rust + React/TypeScript) ile yazıldı. Dijital ses çözümü için [d
   - CSV olarak Excel'e aktarılabilir.
 - **Konuşma kaydı:** Her konuşma ayrı bir WAV dosyası olur ve log ekranında ▶ ile dinlenir. Ayarlar → Kayıtlar'dan kapatılabilir. 380–400 MHz (kamu güvenliği bandı) kaydedilmez.
 - **Ham sinyal (I/Q) kaydı:** İnceleme ve test için.
+- **Deneysel verici (yalnızca HackRF, dummy load):** Mikrofondan dar bant FM yayın. `cargo run --example transmit -- <frekans_hz> [saniye] [tx_gain] [sapma_hz]`. Sadece 50 Ω dummy load ile tezgah denemesi içindir; gerçek antenle yayın için yetki ve izinli bir frekans gerekir. Jammer/karıştırma işlevi bilerek yoktur.
 - **Spektrum ve şelale:** Yakınlaştırma, kaydırma ve otomatik renk aralığı. Log, APRS ve Ayarlar ekranları şelalenin yerinde açılır; spektrum görünür kalır.
 
 ## Donanım
