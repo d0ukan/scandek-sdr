@@ -141,6 +141,9 @@ export type ScanEvent =
   | { kind: "held"; freqHz: number; durationMs: number };
 
 export const startScan = (config: ScanConfig) => invoke<void>("start_scan", { config });
+/** Scan requested with the SDR_PLAY_SCAN environment variable, if any. */
+export const startupScan = () =>
+  invoke<{ startMhz: number; endMhz: number; protocols: string[] } | null>("startup_scan");
 export const stopScan = () => invoke<void>("stop_scan");
 export const scanSkip = () => invoke<void>("scan_skip");
 export const setScanThreshold = (db: number) => invoke<void>("set_scan_threshold", { db });

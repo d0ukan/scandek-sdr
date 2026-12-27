@@ -185,6 +185,7 @@ pub fn start(
             let _ = on_frame.send(InvokeResponseBody::Raw(frame.to_bytes()));
         }),
         Box::new(move |message, fatal| {
+            eprintln!("engine: {message}");
             let _ = app.emit("engine-message", EngineMessage { message, fatal });
         }),
         Arc::new(move |ev: ApiEvent| {
@@ -434,11 +435,61 @@ pub fn stop_recording(state: State<'_, AppState>) -> Result<(), String> {
     state.send(Command::StopRecording)
 }
 
+/// Scan to start by itself when the app opens: `SDR_PLAY_SCAN=158-160` (MHz)
+/// or `SDR_PLAY_SCAN=158-160:p25,fm`.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartupScan {
+    start_mhz: f64,
+    end_mhz: f64,
+    /// Empty: keep the user's selection.
+    protocols: Vec<String>,
+}
+
+#[tauri::command]
+pub fn startup_scan() -> Option<StartupScan> {
+    parse_startup_scan(&std::env::var("SDR_PLAY_SCAN").ok()?)
+}
+
+fn parse_startup_scan(s: &str) -> Option<StartupScan> {
+    let (range, protocols) = s.split_once(':').unwrap_or((s, ""));
+    let (start, end) = range.split_once('-')?;
+    Some(StartupScan {
+        start_mhz: start.trim().parse().ok()?,
+        end_mhz: end.trim().parse().ok()?,
+        protocols: protocols
+            .split(',')
+            .map(|p| p.trim().to_lowercase())
+            .filter(|p| !p.is_empty())
+            .collect(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_startup_scan() {
+        let s = parse_startup_scan("158-160.5:P25, fm").unwrap();
+        assert_eq!((s.start_mhz, s.end_mhz), (158.0, 160.5));
+        assert_eq!(s.protocols, ["p25", "fm"]);
+        assert!(parse_startup_scan("158-160").unwrap().protocols.is_empty());
+        assert!(parse_startup_scan("158").is_none());
+    }
+}
+
 #[tauri::command]
 pub fn start_scan(state: State<'_, AppState>, config: ScanConfig) -> Result<(), String> {
     if config.end_hz <= config.start_hz || config.raster_hz == 0 {
         return Err("invalid scan range".into());
     }
+    eprintln!(
+        "scan: {:.4}-{:.4} MHz, threshold {} dB",
+        config.start_hz as f64 / 1e6,
+        config.end_hz as f64 / 1e6,
+        config.threshold_db
+    );
     state.send(Command::StartScan(config))
 }
 

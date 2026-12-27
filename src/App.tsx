@@ -7,7 +7,7 @@ import { SidePanel, protoName, type FoundEntry, type HistoryEntry } from "./comp
 import { ChannelList } from "./components/ChannelList";
 import { DEFAULT_BANK, MEMORY_BAND, newId, type Channel } from "./lib/memory";
 import { bandById, customBand, CUSTOM_BAND } from "./lib/bands";
-import { DEFAULT_PROTOCOLS } from "./lib/protocols";
+import { ALL_PROTOCOLS, DEFAULT_PROTOCOLS } from "./lib/protocols";
 import { Spectrum } from "./components/Spectrum";
 import { TopBar } from "./components/TopBar";
 import { Waterfall } from "./components/Waterfall";
@@ -553,6 +553,44 @@ export default function App() {
       un.then((u) => u());
     };
   }, []);
+
+  // SDR_PLAY_SCAN: apply the range, then start receiving, then scan. Each step waits
+  // for the state of the one before it.
+  const [autoScan, setAutoScan] = useState<"off" | "ready" | "starting">("off");
+  useEffect(() => {
+    let live = true;
+    ipc
+      .startupScan()
+      .then((s) => {
+        if (!live || !s) return;
+        const list = ALL_PROTOCOLS.filter((p) => s.protocols.includes(p));
+        const mid = Math.round(((s.startMhz + s.endMhz) / 2) * 1e6);
+        changeMode("digital");
+        if (list.length > 0) setProtocolsState(list);
+        setCustomRange({ start: s.startMhz, end: s.endMhz });
+        setBandId(CUSTOM_BAND);
+        // Nobody is there to correct a gain left over from another band.
+        setGainState(null);
+        setVfoHz(mid);
+        setCenterHz(mid);
+        setAutoScan("ready");
+      })
+      .catch(report);
+    return () => {
+      live = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  useEffect(() => {
+    if (autoScan === "ready" && devices.length > 0) {
+      setAutoScan("starting");
+      start();
+    } else if (autoScan === "starting" && running) {
+      setAutoScan("off");
+      startScan();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoScan, devices.length, running]);
 
   const canStart = devices.length > 0;
 

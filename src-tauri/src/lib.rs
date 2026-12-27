@@ -32,6 +32,7 @@ pub fn run() {
             commands::set_mode,
             commands::set_squelch,
             commands::set_volume,
+            commands::startup_scan,
             commands::start_scan,
             commands::stop_scan,
             commands::scan_skip,
