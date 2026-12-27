@@ -30,6 +30,7 @@ const FILE: &[Item] = &[
 const VIEW: &[Item] = &[
     ("log", "Çağrı kaydı", Some("CmdOrCtrl+L")),
     ("aprs", "APRS", Some("CmdOrCtrl+P")),
+    ("adsb", "Uçaklar (ADS-B)", Some("CmdOrCtrl+U")),
     ("settings", "Ayarlar", Some("CmdOrCtrl+,")),
     ("-", "", None),
     ("zoom_in", "Spektrumu yakınlaştır", Some("CmdOrCtrl+Up")),

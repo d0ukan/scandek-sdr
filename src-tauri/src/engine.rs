@@ -52,6 +52,9 @@ pub struct EngineConfig {
     pub aprs: bool,
     #[serde(skip)]
     pub on_aprs: Option<crate::aprs::AprsSink>,
+    /// Aircraft heard while tuned exactly to the ADS-B frequency.
+    #[serde(skip)]
+    pub on_adsb: Option<crate::adsb::AdsbSink>,
     /// Signal identification results for the listened channel.
     #[serde(skip)]
     pub on_ident: Option<crate::ident::IdentSink>,
@@ -78,6 +81,7 @@ impl Default for EngineConfig {
             listen_hz: None,
             aprs: true,
             on_aprs: None,
+            on_adsb: None,
             on_ident: None,
             on_voice: None,
         }
@@ -470,6 +474,7 @@ fn run(
     let mut squelch_db = cfg.squelch_db;
     let mut aprs_on = cfg.aprs;
     let mut aprs_rx: Option<crate::aprs::Receiver> = None;
+    let mut adsb_rx: Option<crate::adsb::Receiver> = None;
     let mut ident = crate::ident::Analyzer::new(demod.if_rate(), 0.5);
     let mut ident_center = center;
     let mut ident_offset = vfo_offset;
@@ -906,6 +911,23 @@ fn run(
 
         // Scanner: while sweeping, blocks only feed the hop measurement (no audio).
         let mut listening = true;
+        // Centred on the ADS-B frequency (other listening stays off the middle): read the
+        // aircraft; there is nothing to hear.
+        let adsb = cfg.on_adsb.as_ref().filter(|_| {
+            scan.is_none()
+                && vfo_offset == 0
+                && center.abs_diff(crate::adsb::FREQ_HZ) < 10_000
+                && sample_rate == 2_400_000
+        });
+        if let Some(sink) = adsb {
+            listening = false;
+            let rx = adsb_rx.get_or_insert_with(Default::default);
+            if let Some(s) = rx.process(&iq) {
+                (sink.0)(s);
+            }
+        } else {
+            adsb_rx = None;
+        }
         let dec_act = decoder.as_ref().map(|d| d.activity());
         if let Some(sc) = scan.as_mut() {
             let now = Instant::now();
@@ -1319,6 +1341,61 @@ mod tests {
     use super::*;
     use crate::device::fake::{Fake, State};
     use std::sync::Mutex;
+
+    #[test]
+    fn lists_aircraft_on_the_ads_b_frequency_only() {
+        use crate::dsp::Complex32;
+        let mut iq = vec![Complex32::new(0.0, 0.0); READ_BYTES / 2];
+        for k in 0..4 {
+            let at = 500.3 + 4000.0 * k as f64;
+            let msg = "8D40621D58C382D690C8AC2863A7";
+            crate::adsb::demod::tests::add_message(&mut iq, at, msg, 0.4);
+        }
+        let byte = |v: f32| (v * 127.5 + 127.5) as u8;
+        let fake = Fake(Arc::new(Mutex::new(State {
+            blocks: usize::MAX,
+            signal: iq.iter().flat_map(|c| [byte(c.re), byte(c.im)]).collect(),
+            ..Default::default()
+        })));
+        let seen: Arc<Mutex<Vec<crate::adsb::Snapshot>>> = Default::default();
+        let s = seen.clone();
+        let cfg = EngineConfig {
+            audio: false,
+            center_hz: crate::adsb::FREQ_HZ,
+            on_adsb: Some(crate::adsb::AdsbSink(Arc::new(move |x| {
+                s.lock().unwrap().push(x)
+            }))),
+            ..Default::default()
+        };
+        let engine = Engine::start(
+            fake.open().unwrap(),
+            cfg,
+            Box::new(|_| {}),
+            Box::new(|_, _| {}),
+            Arc::new(|_| {}),
+            Box::new(|_| {}),
+        )
+        .unwrap();
+        let t = Instant::now();
+        while seen.lock().unwrap().is_empty() {
+            assert!(t.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let first = seen.lock().unwrap()[0].clone();
+        assert_eq!(first.aircraft.len(), 1, "{first:?}");
+        assert_eq!(first.aircraft[0].icao, "40621D");
+        assert_eq!(first.aircraft[0].altitude_ft, Some(38000));
+        engine
+            .send(Command::SetTuning {
+                center_hz: 1_090_250_000,
+                vfo_offset_hz: -250_000,
+            })
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let n = seen.lock().unwrap().len();
+        std::thread::sleep(Duration::from_millis(1300));
+        assert_eq!(seen.lock().unwrap().len(), n);
+    }
 
     #[test]
     fn scan_goes_on_after_the_receiver_was_unplugged() {

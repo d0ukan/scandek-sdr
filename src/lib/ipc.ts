@@ -273,6 +273,33 @@ export const openMap = (lat: number, lon: number) => invoke<void>("open_map", { 
 export const onAprsPacket = (cb: (p: AprsPacket) => void): Promise<UnlistenFn> =>
   listen<AprsPacket>("aprs-packet", (e) => cb(e.payload));
 
+/** One aircraft heard on 1090 MHz. */
+export interface Aircraft {
+  /** 24-bit address, hex. */
+  icao: string;
+  callsign: string;
+  squawk: string;
+  altitudeFt: number | null;
+  speedKt: number | null;
+  /** Degrees from north. */
+  track: number | null;
+  climbFpm: number | null;
+  lat: number | null;
+  lon: number | null;
+  onGround: boolean;
+  messages: number;
+  ageS: number;
+  positionAgeS: number | null;
+}
+export interface AdsbSnapshot {
+  aircraft: Aircraft[];
+  /** Messages in the last second. */
+  messages: number;
+}
+/** Once a second while listening on 1090 MHz. */
+export const onAdsb = (cb: (s: AdsbSnapshot) => void): Promise<UnlistenFn> =>
+  listen<AdsbSnapshot>("adsb", (e) => cb(e.payload));
+
 /** What the listened signal most likely is (measured, not decoded). */
 export interface SignalIdent {
   label: string;

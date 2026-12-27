@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { SettingsPanel, type SettingsSection } from "./components/SettingsPanel";
 import { LogView } from "./components/LogView";
+import { AircraftView } from "./components/AircraftView";
 import { AprsView } from "./components/AprsView";
 import { ScanBar, type ScanState } from "./components/ScanBar";
 import { SidePanel, protoName, type FoundEntry, type HistoryEntry } from "./components/SidePanel";
@@ -16,6 +17,7 @@ import * as ipc from "./lib/ipc";
 import { modeInfo } from "./lib/modes";
 import { formatMHz } from "./lib/format";
 import { usePersistent } from "./lib/persist";
+import { ADSB_HZ, clearSky, updateSky } from "./lib/aircraft";
 import { resetView, setSpans, showSpan, zoomAt } from "./lib/view";
 
 const MIN_HZ = 24e6;
@@ -32,6 +34,7 @@ const DC_GUARD = 30_000;
 
 /** Center frequency to use for `vfo`, keeping `center` when it still fits. */
 function centerFor(vfo: number, center: number, halfBw: number): number {
+  if (vfo === ADSB_HZ) return vfo; // reads aircraft; needs the whole band around it
   const off = Math.abs(vfo - center);
   if (off < DC_GUARD + halfBw || off + halfBw > SAMPLE_RATE * EDGE_MARGIN) {
     return Math.max(MIN_HZ, vfo + DC_OFFSET);
@@ -67,6 +70,9 @@ export default function App() {
   const [logOpen, setLogOpen] = useState(false);
   const [aprsOpen, setAprsOpen] = useState(false);
   const [aprsCount, setAprsCount] = useState(0);
+  const [airOpen, setAirOpen] = useState(false);
+  /** Where to go back to after the aircraft. */
+  const [beforeAir, setBeforeAir] = usePersistent("beforeAircraftHz", 446_006_250);
   const [ident, setIdent] = useState<ipc.SignalIdent | null>(null);
   const scanStateRef = useRef<ScanState>("off");
   const [info, setInfo] = useState<ipc.StartInfo | null>(null);
@@ -122,16 +128,17 @@ export default function App() {
 
   // Escape closes the log or settings screen.
   useEffect(() => {
-    if (!logOpen && !settingsOpen && !aprsOpen) return;
+    if (!logOpen && !settingsOpen && !aprsOpen && !airOpen) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
       setLogOpen(false);
       setSettingsOpen(false);
       setAprsOpen(false);
+      setAirOpen(false);
     };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
-  }, [logOpen, settingsOpen, aprsOpen]);
+  }, [logOpen, settingsOpen, aprsOpen, airOpen]);
 
   // Signal identification; while the scanner holds, tag the found entry with it.
   useEffect(() => {
@@ -158,6 +165,18 @@ export default function App() {
       un.then((u) => u());
     };
   }, []);
+
+  const listeningAir = running && scanState === "off" && vfoHz === ADSB_HZ && centerHz === ADSB_HZ;
+  useEffect(() => {
+    if (!listeningAir) return;
+    let live = true;
+    const un = ipc.onAdsb((s) => live && updateSky(s));
+    return () => {
+      live = false;
+      un.then((u) => u());
+      clearSky();
+    };
+  }, [listeningAir]);
 
   const report = (e: unknown) => setMessage(String(e));
 
@@ -264,16 +283,18 @@ export default function App() {
     if (running) fn().catch(report);
   };
 
-  const start = async () => {
+  const start = async (at = vfoHz) => {
     setMessage(null);
-    const center = centerFor(vfoHz, centerHz, modeInfo(mode).bandwidth / 2);
+    const vfo = at;
+    setVfoHz(vfo);
+    const center = centerFor(vfo, centerHz, modeInfo(mode).bandwidth / 2);
     setCenterHz(center);
     try {
       const i = await ipc.start(
         {
           deviceIndex,
           centerHz: center,
-          vfoOffsetHz: vfoHz - center,
+          vfoOffsetHz: vfo - center,
           sampleRate: SAMPLE_RATE,
           gain,
           ppm,
@@ -294,7 +315,7 @@ export default function App() {
         if (width === i.views[0]) setCenterHz(viewCenter);
         ipc.setView(width, viewCenter).catch(report);
       });
-      if (viewWidth !== i.sampleRate) showSpan(viewWidth, vfoHz, center);
+      if (viewWidth !== i.sampleRate && vfo !== ADSB_HZ) showSpan(viewWidth, vfo, center);
       setRunning(true);
     } catch (e) {
       report(e);
@@ -470,8 +491,29 @@ export default function App() {
     if (scanState !== "off") whenRunning(() => ipc.setScanThreshold(db));
   };
 
+  const toggleAir = () => {
+    setSettingsOpen(false);
+    setLogOpen(false);
+    setAprsOpen(false);
+    setAirOpen(!airOpen);
+  };
+
+  const listenAir = () => {
+    if (vfoHz !== ADSB_HZ) setBeforeAir(vfoHz);
+    if (!running) return void start(ADSB_HZ);
+    // The narrow view receives best.
+    whenRunning(() => ipc.setView(SAMPLE_RATE, ADSB_HZ));
+    tune(ADSB_HZ);
+  };
+
+  const leaveAir = () => {
+    tune(beforeAir);
+    if (viewWidth !== SAMPLE_RATE) showSpan(viewWidth, beforeAir, beforeAir);
+  };
+
   const toggleLog = () => {
     setSettingsOpen(false);
+    setAirOpen(false);
     setAprsOpen(false);
     setLogOpen(!logOpen);
   };
@@ -479,6 +521,7 @@ export default function App() {
   const toggleAprs = () => {
     setSettingsOpen(false);
     setLogOpen(false);
+    setAirOpen(false);
     setAprsOpen(!aprsOpen);
   };
 
@@ -498,6 +541,7 @@ export default function App() {
     if (section) setSettingsSection(section);
     setLogOpen(false);
     setAprsOpen(false);
+    setAirOpen(false);
     setSettingsOpen(open);
   };
 
@@ -540,6 +584,9 @@ export default function App() {
         break;
       case "aprs":
         toggleAprs();
+        break;
+      case "adsb":
+        toggleAir();
         break;
       case "aprs_tune":
         tuneAprs();
@@ -624,7 +671,7 @@ export default function App() {
       <TopBar
         running={running}
         canStart={canStart}
-        onStart={start}
+        onStart={() => start()}
         onStop={stop}
         vfoHz={vfoHz}
         step={step}
@@ -647,25 +694,37 @@ export default function App() {
         onToggleLog={toggleLog}
         aprsOpen={aprsOpen}
         onToggleAprs={toggleAprs}
+        airOpen={airOpen}
+        onToggleAir={toggleAir}
         onToggleSettings={() => toggleSettings()}
       />
       <div className="main">
         <div className="display">
-          {!running && (
+          {!running && !airOpen && (
             <div className="overlay">
               {canStart ? "Başlamak için ▶ Başlat'a bas" : "SDR bulunamadı. Takılı olduğundan emin ol, sonra ⚙ Ayarlar'ı aç."}
             </div>
           )}
-          <Spectrum
+          {/* The map gets the whole height. */}
+          {!airOpen && <Spectrum
             dbMin={dbMin}
             dbMax={dbMax}
             channelBw={modeInfo(mode).bandwidth}
             onTune={(hz) => tune(hz, true)}
             onStepTune={(d) => tune(vfoHz + d * step)}
             hideVfo={scanState === "sweeping"}
-          />
-          {settingsOpen || logOpen || aprsOpen ? (
+          />}
+          {settingsOpen || logOpen || aprsOpen || airOpen ? (
             <div className="pane screen">
+            {airOpen && (
+              <AircraftView
+                listening={listeningAir}
+                canListen={canStart}
+                onListen={listenAir}
+                onBack={leaveAir}
+                onClose={() => setAirOpen(false)}
+              />
+            )}
             {settingsOpen && (
               <SettingsPanel
                 section={settingsSection}
@@ -814,6 +873,9 @@ export default function App() {
         {info && <span>{device?.product || "SDR"} · {info.tuner}</span>}
         {running && <span>{fps} fps</span>}
         {running && <GainReadout />}
+        {listeningAir && !airOpen && (
+          <button className="rec" onClick={toggleAir} title="Uçak haritasını göster">Uçaklar dinleniyor</button>
+        )}
         {aprsCount > 0 && (
           <button className="rec" onClick={toggleAprs} title="APRS paketlerini göster">
             APRS {aprsCount}

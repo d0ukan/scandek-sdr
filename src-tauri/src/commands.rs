@@ -174,6 +174,11 @@ pub fn start(
         let _ = aprs_app.emit("aprs-packet", p);
     })));
 
+    let adsb_app = app.clone();
+    config.on_adsb = Some(crate::adsb::AdsbSink(Arc::new(move |s| {
+        let _ = adsb_app.emit("adsb", s);
+    })));
+
     let mut dev = Radio::open(args.device_index)?;
     let tuner = dev.tuner_name().to_string();
     let gains = dev.tuner_gains();

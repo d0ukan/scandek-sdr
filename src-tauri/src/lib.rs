@@ -1,3 +1,4 @@
+pub mod adsb;
 pub mod aprs;
 pub mod audio;
 pub mod calllog;

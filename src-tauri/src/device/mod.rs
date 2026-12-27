@@ -593,6 +593,8 @@ pub mod fake {
         pub refuse: usize,
         pub opened: usize,
         pub center: u32,
+        /// Every block; silence if empty.
+        pub signal: Vec<u8>,
     }
 
     #[derive(Clone, Default)]
@@ -621,12 +623,16 @@ pub mod fake {
 
         pub fn start_stream(&self, buf_len: u32) -> Result<IqStream, String> {
             let (tx, rx) = mpsc::sync_channel(4);
-            let blocks = self.0.lock().unwrap().blocks;
+            let (blocks, mut signal) = {
+                let s = self.0.lock().unwrap();
+                (s.blocks, s.signal.clone())
+            };
+            signal.resize(buf_len as usize, 127);
             std::thread::spawn(move || {
                 for _ in 0..blocks {
                     if tx
                         .send(Block {
-                            iq: vec![127; buf_len as usize],
+                            iq: signal.clone(),
                             wide: Vec::new(),
                         })
                         .is_err()

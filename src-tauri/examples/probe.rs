@@ -36,6 +36,13 @@ fn main() -> Result<(), String> {
         vfo_offset_hz: offset,
         mode,
         audio,
+        // Centred on 1090 MHz: list the aircraft.
+        on_adsb: Some(sdr_play_lib::adsb::AdsbSink(Arc::new(|s| {
+            println!("ads-b: {} messages", s.messages);
+            for a in s.aircraft {
+                println!("  {a:?}");
+            }
+        }))),
         ..Default::default()
     };
     let engine = Engine::start(

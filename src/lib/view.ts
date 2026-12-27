@@ -3,6 +3,7 @@
  * received span: 0 = lowest frequency of the frame, 1 = highest.
  */
 
+import { ADSB_HZ } from "./aircraft";
 import { frameBus } from "./frameBus";
 
 const MAX_ZOOM = 64;
@@ -71,6 +72,8 @@ export interface Span {
 function placeSpan(list: number[], span: number, vfo: number, center: number): number {
   const reach = span === list[0] ? span * 0.4 : span / 2 - 400_000;
   const c = Math.min(vfo + reach, Math.max(vfo - reach, center));
+  // ADS-B is only read in the middle of the received band.
+  if (vfo === ADSB_HZ && span === list[0]) return vfo;
   if (Math.abs(c - vfo) >= DC_KEEP_OFF) return Math.round(c);
   return Math.round(vfo + (c < vfo ? -DC_KEEP_OFF : DC_KEEP_OFF));
 }

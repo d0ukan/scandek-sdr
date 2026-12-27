@@ -17,6 +17,7 @@ Tauri 2 (Rust + React/TypeScript) ile yazıldı. Dijital ses çözümü için [d
 - **Kanal hafızası:** Frekans, mod ve protokoller ad ve grupla kaydedilir. Tek tıkla geri dönülür; ★ ile işaretlenen kanallar taranır.
 - **Sinyal tanıma:** Bilinmeyen bir sinyalin fiziksel katman imzası ölçülür: bant genişliği, FSK/PSK, sembol hızı, sapma, TDMA, CTCSS. Buna göre "DMR", "P25 Faz 2", "çağrı cihazı" gibi bir tahmin üretilir.
 - **APRS alıcısı:** AFSK 1200 ve AX.25 çözülür; konum, mesaj, nesne, hava durumu, telemetri ve Mic-E paketleri okunur. Konumlar haritada açılabilir.
+- **Uçaklar (ADS-B):** 1090 MHz'deki uçak yayınları çözülür; konum, yükseklik, hız, yön ve çağrı adı internetsiz çalışan bir haritada gösterilir. Harita verisi: [Natural Earth](https://www.naturalearthdata.com/) (kamu malı), `scripts/build-map.py` ile küçültülür.
 - **Kalıcı kayıt:**
   - Çağrılar ve APRS paketleri SQLite'a yazılır.
   - Kayıtlar filtrelenebilir, art arda gelen aynı çağrılar tek satırda birleşir.
@@ -86,6 +87,7 @@ cargo test
 | Ctrl+S | Frekansı kanal olarak kaydet |
 | Ctrl+L | Çağrı kaydı |
 | Ctrl+P | APRS |
+| Ctrl+U | Uçaklar (ADS-B) |
 | Ctrl+, | Ayarlar |
 | Ctrl+E | Çağrı kaydını CSV'ye aktar |
 | Ctrl+1…4 | Mod: Dijital, FM, AM, Radyo |
@@ -102,6 +104,7 @@ src-tauri/src/
   scanner.rs         Atlama planı ve kanal algılama
   ident.rs           Sinyal tanıma
   aprs/              AFSK demodülatör, AX.25, APRS ayrıştırma
+  adsb/              1090 MHz Mode S çözücü, uçak listesi
   calllog.rs         SQLite kayıt ve CSV aktarımı
   commands.rs        Arayüze açılan komutlar
   menu.rs            Pencere menüsü

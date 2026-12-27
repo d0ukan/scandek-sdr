@@ -27,6 +27,8 @@ interface Props {
   onToggleLog: () => void;
   aprsOpen: boolean;
   onToggleAprs: () => void;
+  airOpen: boolean;
+  onToggleAir: () => void;
 }
 
 export function TopBar(p: Props) {
@@ -135,6 +137,13 @@ export function TopBar(p: Props) {
         title="APRS paketleri: istasyonlar, konumlar, mesajlar"
       >
         APRS
+      </button>
+      <button
+        className={p.airOpen ? "btn aprs-btn active" : "btn aprs-btn"}
+        onClick={p.onToggleAir}
+        title="Çevredeki uçaklar haritada (ADS-B, 1090 MHz)"
+      >
+        Uçaklar
       </button>
       <button
         className={p.settingsOpen ? "icon gear active" : "icon gear"}
