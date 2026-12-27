@@ -1,4 +1,6 @@
+import { useEffect, useState } from "react";
 import type { DeviceInfo, Protocol, Undecoded } from "../lib/ipc";
+import { spanHz, subscribeView } from "../lib/view";
 import { ProtocolChips } from "./ProtocolChips";
 
 const STEPS = [1e3, 5e3, 6.25e3, 10e3, 12.5e3, 25e3, 100e3, 1e6];
@@ -36,6 +38,10 @@ interface Props {
   onSection: (s: SettingsSection) => void;
   onClose: () => void;
   devices: DeviceInfo[];
+  /** Widths of the spectrum on offer, Hz. */
+  views: number[];
+  viewWidth: number;
+  onViewWidth: (hz: number) => void;
   deviceIndex: number;
   onDeviceIndex: (i: number) => void;
   running: boolean;
@@ -237,9 +243,35 @@ function DeviceSection(p: Props) {
   );
 }
 
+/** Bandwidth of the view. Zooming changes it too; then this follows. */
+function ViewWidthRow(p: Props) {
+  const [now, setNow] = useState(spanHz());
+  useEffect(() => subscribeView(() => setNow(spanHz())), []);
+  const chosen = p.running && now > 0 ? now : p.viewWidth;
+  return (
+    <Row label="Bant genişliği (BW)">
+      <select
+        value={p.views.includes(chosen) ? chosen : p.views[0]}
+        disabled={p.views.length < 2}
+        onChange={(e) => p.onViewWidth(Number(e.target.value))}
+      >
+        {p.views.map((w) => (
+          <option key={w} value={w}>{(w / 1e6).toFixed(1)} MHz</option>
+        ))}
+      </select>
+      <small>
+        {p.views.length < 2
+          ? "Bu alıcıda sabit; HackRF One'da 19,2 MHz'e kadar"
+          : "geniş: çok yayın görünür, tarama hızlanır · dar: zayıf sinyalde daha iyi"}
+      </small>
+    </Row>
+  );
+}
+
 function DisplaySection(p: Props) {
   return (
     <Section title="Görünüm">
+      <ViewWidthRow {...p} />
       <Row label="Ayar adımı">
         <select value={p.step} onChange={(e) => p.onStep(Number(e.target.value))}>
           {STEPS.map((s) => (

@@ -16,11 +16,13 @@ import * as ipc from "./lib/ipc";
 import { modeInfo } from "./lib/modes";
 import { formatMHz } from "./lib/format";
 import { usePersistent } from "./lib/persist";
-import { resetView, setSpans, zoomAt } from "./lib/view";
+import { resetView, setSpans, showSpan, zoomAt } from "./lib/view";
 
 const MIN_HZ = 24e6;
 const MAX_HZ = 1766e6;
 const SAMPLE_RATE = 2_400_000;
+/** What a HackRF offers, for choosing before it is started (`StartInfo.views` after). */
+const HACKRF_VIEWS = [2_400_000, 9_600_000, 19_200_000];
 /** Keep the VFO this far inside the captured band before recentering. */
 const EDGE_MARGIN = 0.42;
 /** Hardware center sits this far from the VFO so the signal never lands on the DC spike. */
@@ -96,6 +98,7 @@ export default function App() {
   const [gain, setGainState] = usePersistent<number | null>("gain", null);
   const [ppm, setPpmState] = usePersistent("ppm", 0);
   const [fftSize, setFftSizeState] = usePersistent("fftSize", 2048);
+  const [viewWidth, setViewWidth] = usePersistent("viewWidthHz", SAMPLE_RATE);
   const [dbMin, setDbMin] = usePersistent("dbMin", -60);
   const [dbMax, setDbMax] = usePersistent("dbMax", -10);
   const [autoLevelOn, setAutoLevelOn] = usePersistent("autoLevel", true);
@@ -291,6 +294,7 @@ export default function App() {
         if (width === i.views[0]) setCenterHz(viewCenter);
         ipc.setView(width, viewCenter).catch(report);
       });
+      if (viewWidth !== i.sampleRate) showSpan(viewWidth, vfoHz, center);
       setRunning(true);
     } catch (e) {
       report(e);
@@ -698,6 +702,12 @@ export default function App() {
                 onPpm={(p) => {
                   setPpmState(p);
                   whenRunning(() => ipc.setPpm(p));
+                }}
+                views={info?.views ?? (device?.name === "HackRF" ? HACKRF_VIEWS : [SAMPLE_RATE])}
+                viewWidth={viewWidth}
+                onViewWidth={(w) => {
+                  setViewWidth(w);
+                  if (running) showSpan(w, vfoHz, centerHz);
                 }}
                 fftSize={fftSize}
                 onFftSize={(n) => {

@@ -56,6 +56,7 @@ export function setSpans(list: number[], request: typeof requestSpan) {
   spans = list;
   requestSpan = request;
   pending = null;
+  shown = null;
 }
 
 export interface Span {
@@ -66,18 +67,36 @@ export interface Span {
   vfo: number;
 }
 
+/** Centre for a span near `center` that keeps `vfo` well inside and off the middle. */
+function placeSpan(list: number[], span: number, vfo: number, center: number): number {
+  const reach = span === list[0] ? span * 0.4 : span / 2 - 400_000;
+  const c = Math.min(vfo + reach, Math.max(vfo - reach, center));
+  if (Math.abs(c - vfo) >= DC_KEEP_OFF) return Math.round(c);
+  return Math.round(vfo + (c < vfo ? -DC_KEEP_OFF : DC_KEEP_OFF));
+}
+
+/** Shows all of a span of this width around the listened frequency. */
+export function showSpan(span: number, vfo: number, center: number) {
+  if (!spans.includes(span)) return;
+  if (shown?.span === span) {
+    setView(1, 0);
+    return;
+  }
+  const c = placeSpan(spans, span, vfo, center);
+  pending = { span, center: c, width: span, since: Date.now() };
+  requestSpan(span, c);
+}
+
+/** Width the receiver shows now, Hz (0 before the first frame). */
+export const spanHz = () => shown?.span ?? 0;
+
 /**
  * The span to switch to for showing `win`, or null to stay. Wider only when `win` does
  * not fit any more, narrower (better resolution, less load) as soon as it fits well.
  * The listened frequency always stays inside.
  */
 export function pickSpan(list: number[], now: Span, win: { center: number; width: number }) {
-  const place = (span: number) => {
-    const reach = span === list[0] ? span * 0.4 : span / 2 - 400_000;
-    let c = Math.min(now.vfo + reach, Math.max(now.vfo - reach, win.center));
-    if (Math.abs(c - now.vfo) < DC_KEEP_OFF) c = now.vfo + (c < now.vfo ? -DC_KEEP_OFF : DC_KEEP_OFF);
-    return { span, center: Math.round(c) };
-  };
+  const place = (span: number) => ({ span, center: placeSpan(list, span, now.vfo, win.center) });
   if (win.width > now.width * 1.001) {
     const wider = list.find((s) => s >= win.width * 0.999) ?? list[list.length - 1];
     return wider !== undefined && wider > now.width ? place(wider) : null;
@@ -127,10 +146,10 @@ frameBus.subscribe((f) => {
   }
   const first = shown === null;
   shown = { span: f.sampleRate, center: f.centerHz };
-  const p = pending?.span === f.sampleRate ? pending : null;
+  const p = pending?.span === f.sampleRate && Date.now() - pending.since < 5000 ? pending : null;
   if (p) setView(f.sampleRate / p.width, (p.center - f.centerHz) / f.sampleRate);
   else if (!first) setView(1, 0);
-  pending = null;
+  if (p) pending = null;
   listeners.forEach((l) => l());
 });
 
