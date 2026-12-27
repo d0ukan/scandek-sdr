@@ -125,6 +125,9 @@ pub enum ScanEvent {
     /// Digital mode gave up on a held channel; `locked` when it became a lockout.
     #[serde(rename_all = "camelCase")]
     Undecoded { freq_hz: u32, locked: bool },
+    /// A held channel was left; `duration_ms` is how long it was on air.
+    #[serde(rename_all = "camelCase")]
+    Held { freq_hz: u32, duration_ms: u32 },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -137,9 +140,27 @@ pub struct ScanHit {
 pub type ScanSink = Box<dyn FnMut(ScanEvent) + Send>;
 
 impl Scanner {
+    /// Reports the end of a hold, if one is running.
+    fn end_hold(&self, on_scan: &mut ScanSink) {
+        if let ScanPhase::Hold {
+            freq,
+            quiet_since,
+            started,
+            ..
+        } = self.phase
+        {
+            let end = quiet_since.unwrap_or_else(Instant::now);
+            on_scan(ScanEvent::Held {
+                freq_hz: freq,
+                duration_ms: end.saturating_duration_since(started).as_millis() as u32,
+            });
+        }
+    }
+
     /// Moves to the next hop (wrapping and reporting a finished sweep) and returns
     /// the center frequency to tune.
     fn advance(&mut self, on_scan: &mut ScanSink) -> u32 {
+        self.end_hold(on_scan);
         self.idx += 1;
         if self.idx >= self.hops.len() {
             self.idx = 0;
@@ -186,6 +207,12 @@ const ANALOG_FALLBACK_DELAY: Duration = Duration::from_millis(700);
 /// ...and not within this long after the last decoded digital activity.
 const ANALOG_AFTER_DIGITAL: Duration = Duration::from_millis(1500);
 
+/// Skip time after a channel has hit the hold limit `n` times before: 5, 10, 20, 40,
+/// then 60 minutes.
+fn overstay_skip(n: u32) -> Duration {
+    (SCAN_UNDECODED_SKIP * (1 << n.min(4))).min(Duration::from_secs(3600))
+}
+
 enum ScanPhase {
     Settle(u32),
     Measure(u32),
@@ -207,6 +234,8 @@ struct Scanner {
     fft: SpectrumAnalyzer,
     sweep_start: Instant,
     skip_until: HashMap<u32, Instant>,
+    /// How often in a row each channel ran into the hold limit.
+    overstays: HashMap<u32, u32>,
 }
 
 /// One display frame: spectrum plus the current channel state.
@@ -453,13 +482,19 @@ fn run(
                 Err(TryRecvError::Disconnected) => return,
             };
             let res = match cmd {
-                Command::Stop => return,
+                Command::Stop => {
+                    if let Some(sc) = &scan {
+                        sc.end_hold(&mut on_scan);
+                    }
+                    return;
+                }
                 Command::SetTuning {
                     center_hz,
                     vfo_offset_hz,
                 } => {
                     // Manual tuning takes over from the scanner.
-                    if scan.take().is_some() {
+                    if let Some(sc) = scan.take() {
+                        sc.end_hold(&mut on_scan);
                         on_scan(ScanEvent::Status {
                             state: "off",
                             freq_hz: 0,
@@ -535,6 +570,9 @@ fn run(
                     Ok(())
                 }
                 Command::StartScan(cfg) => {
+                    if let Some(sc) = &scan {
+                        sc.end_hold(&mut on_scan);
+                    }
                     let hops = scanner::hop_centers(&cfg, sample_rate);
                     let first = hops[0];
                     scan = Some(Scanner {
@@ -545,6 +583,7 @@ fn run(
                         fft: SpectrumAnalyzer::new(SCAN_FFT),
                         sweep_start: Instant::now(),
                         skip_until: HashMap::new(),
+                        overstays: HashMap::new(),
                     });
                     on_scan(ScanEvent::Status {
                         state: "sweeping",
@@ -556,7 +595,9 @@ fn run(
                     })
                 }
                 Command::StopScan => {
-                    scan = None;
+                    if let Some(sc) = scan.take() {
+                        sc.end_hold(&mut on_scan);
+                    }
                     on_scan(ScanEvent::Status {
                         state: "off",
                         freq_hz: 0,
@@ -781,6 +822,21 @@ fn run(
                             spectrum.reset();
                         }
                         next = ScanPhase::Settle(SCAN_SETTLE_BLOCKS);
+                    } else if sc.cfg.max_hold_ms > 0
+                        && now - started >= Duration::from_millis(sc.cfg.max_hold_ms as u64)
+                    {
+                        // Still on air after the limit: come back later, and later each
+                        // time, so permanent signals cost less and less of the scan.
+                        let n = sc.overstays.entry(freq).or_insert(0);
+                        let skip = overstay_skip(*n);
+                        *n += 1;
+                        sc.skip_until.insert(freq, now + skip);
+                        let hop = sc.advance(&mut on_scan);
+                        if dev.set_center_freq(hop).is_ok() {
+                            center = dev.center_freq();
+                            spectrum.reset();
+                        }
+                        next = ScanPhase::Settle(SCAN_SETTLE_BLOCKS);
                     } else if measured + 1 >= SCAN_MEASURE_BLOCKS {
                         if let Some(bins) = sc.fft.take_db() {
                             let level = scanner::level_above_floor(
@@ -809,6 +865,7 @@ fn run(
                             if quiet.is_some_and(|q| {
                                 now - q >= Duration::from_millis(sc.cfg.hang_ms as u64)
                             }) {
+                                sc.overstays.remove(&freq);
                                 let hop = sc.advance(&mut on_scan);
                                 if dev.set_center_freq(hop).is_ok() {
                                     center = dev.center_freq();

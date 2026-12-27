@@ -294,3 +294,4 @@ button:disabled { opacity: 0.5; cursor: default; }
 .save-actions { display: flex; gap: 6px; }
 .icon.add { padding: 2px 5px; font-size: 13px; }
 .icon.add:hover { color: var(--accent); }
+.log-tabs { display: flex; gap: 4px; }

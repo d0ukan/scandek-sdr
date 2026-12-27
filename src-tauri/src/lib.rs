@@ -37,6 +37,7 @@ pub fn run() {
             commands::set_scan_threshold,
             commands::set_protocols,
             commands::log_query,
+            commands::freq_summary,
             commands::aprs_query,
             commands::set_aprs,
             commands::open_map,

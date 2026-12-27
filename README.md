@@ -20,6 +20,7 @@ Tauri 2 (Rust + React/TypeScript) ile yazıldı. Dijital ses çözümü için [d
 - **Kalıcı kayıt:**
   - Çağrılar ve APRS paketleri SQLite'a yazılır.
   - Kayıtlar filtrelenebilir, art arda gelen aynı çağrılar tek satırda birleşir.
+  - Frekans özeti: taramanın hangi frekansta kaç defa, ne kadar süre, ne tür yayın bulduğu. Gece boyu tarama için uygundur; alıcı çalışırken bilgisayar uykuya geçmez.
   - CSV olarak Excel'e aktarılabilir.
 - **Ham sinyal (I/Q) kaydı:** İnceleme ve test için.
 - **Spektrum ve şelale:** Yakınlaştırma, kaydırma ve otomatik renk aralığı. Log, APRS ve Ayarlar ekranları şelalenin yerinde açılır; spektrum görünür kalır.

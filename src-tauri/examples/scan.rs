@@ -1,5 +1,5 @@
 //! Headless scanner test:
-//!   cargo run --example scan -- <start_hz> <end_hz> [seconds] [threshold_db]
+//!   cargo run --example scan -- <start_hz> <end_hz> [seconds] [threshold_db] [max_hold_s]
 //! Sweeps the band with the engine's scanner and prints hits, holds and sweep times.
 
 use sdr_play_lib::device::RtlSdr;
@@ -22,6 +22,7 @@ fn main() -> Result<(), String> {
         .map_err(|e| format!("{e}"))?;
     let secs: u64 = a.get(2).map(|s| s.parse().unwrap()).unwrap_or(10);
     let thr: f32 = a.get(3).map(|s| s.parse().unwrap()).unwrap_or(10.0);
+    let max_hold: u32 = a.get(4).map(|s| s.parse().unwrap()).unwrap_or(0);
 
     let dev = RtlSdr::open(0)?;
     let cfg = EngineConfig {
@@ -53,6 +54,14 @@ fn main() -> Result<(), String> {
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
+            ScanEvent::Held {
+                freq_hz,
+                duration_ms,
+            } => println!(
+                "{:6.2}s left {:.4} MHz after {duration_ms} ms",
+                t0.elapsed().as_secs_f64(),
+                freq_hz as f64 / 1e6
+            ),
             ScanEvent::Sweep { duration_ms } => println!(
                 "{:6.2}s sweep done in {duration_ms} ms",
                 t0.elapsed().as_secs_f64()
@@ -69,6 +78,7 @@ fn main() -> Result<(), String> {
         skip_carriers: true,
         undecoded: Default::default(),
         channels: Vec::new(),
+        max_hold_ms: max_hold * 1000,
     }))?;
     std::thread::sleep(Duration::from_secs(secs));
     Ok(())

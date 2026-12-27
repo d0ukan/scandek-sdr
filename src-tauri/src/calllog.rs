@@ -70,6 +70,38 @@ pub struct Filter {
     pub group: bool,
 }
 
+/// Everything heard on one frequency, from scanner activity and decoded calls.
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FreqRow {
+    pub freq_hz: u32,
+    /// Times the scanner found it on air.
+    pub count: u32,
+    /// Listened time while on air, ms.
+    pub on_air_ms: i64,
+    pub first_ms: i64,
+    pub last_ms: i64,
+    /// Strongest level above the noise floor, dB.
+    pub max_db: Option<f64>,
+    /// Most frequent signal identification ("Analog FM", ...).
+    pub label: String,
+    /// Decoded digital calls.
+    pub calls: u32,
+    pub protocols: String,
+    pub talkgroups: String,
+    pub encrypted: bool,
+}
+
+/// The scanner seeing a channel again within this time is the same transmission.
+const ACTIVITY_GAP_MS: i64 = 10_000;
+
+/// A transmission found by the scanner that may still be going on.
+struct OpenActivity {
+    id: i64,
+    last: i64,
+    level: f32,
+}
+
 /// Transmissions further apart than this are not merged.
 const GROUP_GAP_MS: i64 = 15 * 60 * 1000;
 
@@ -87,6 +119,8 @@ pub struct CallLog {
     conn: Mutex<Connection>,
     /// Calls on air, by (slot, protocol).
     open: Mutex<HashMap<(u8, String), OpenCall>>,
+    /// Recent scanner activity, by frequency.
+    activity: Mutex<HashMap<u32, OpenActivity>>,
 }
 
 impl CallLog {
@@ -107,6 +141,7 @@ impl CallLog {
     fn init(conn: Connection) -> Result<Self, String> {
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=NORMAL;
              CREATE TABLE IF NOT EXISTS calls (
                  id INTEGER PRIMARY KEY,
                  start_ms INTEGER NOT NULL,
@@ -138,6 +173,16 @@ impl CallLog {
                  raw TEXT NOT NULL
              );
              CREATE INDEX IF NOT EXISTS aprs_time ON aprs(time_ms);
+             CREATE TABLE IF NOT EXISTS activity (
+                 id INTEGER PRIMARY KEY,
+                 start_ms INTEGER NOT NULL,
+                 end_ms INTEGER NOT NULL,
+                 on_air_ms INTEGER NOT NULL,
+                 freq_hz INTEGER NOT NULL,
+                 level_db REAL NOT NULL,
+                 label TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS activity_end ON activity(end_ms);
              -- Calls left open by a crash or a power cut are closed at their start.
              UPDATE calls SET end_ms = start_ms WHERE end_ms IS NULL;",
         )
@@ -158,6 +203,7 @@ impl CallLog {
         Ok(Self {
             conn: Mutex::new(conn),
             open: Mutex::new(HashMap::new()),
+            activity: Mutex::new(HashMap::new()),
         })
     }
 
@@ -236,6 +282,189 @@ impl CallLog {
                 close(&conn, &o, now);
             }
         }
+    }
+
+    /// Channels the scanner just saw on air: (frequency, dB above the noise floor).
+    pub fn on_hits(&self, hits: &[(u32, f32)]) {
+        self.hits_at(hits, now_ms());
+    }
+
+    fn hits_at(&self, hits: &[(u32, f32)], now: i64) {
+        let conn = self.conn.lock().unwrap();
+        let mut act = self.activity.lock().unwrap();
+        act.retain(|_, a| now - a.last <= ACTIVITY_GAP_MS);
+        for &(freq, level) in hits {
+            if let Some(a) = act.get_mut(&freq) {
+                a.last = now;
+                a.level = a.level.max(level);
+                let _ = conn.execute(
+                    "UPDATE activity SET end_ms = ?1, level_db = ?2 WHERE id = ?3",
+                    params![now, a.level, a.id],
+                );
+            } else if conn
+                .execute(
+                    "INSERT INTO activity (start_ms, end_ms, on_air_ms, freq_hz, level_db, label)
+                     VALUES (?1, ?1, 0, ?2, ?3, '')",
+                    params![now, freq, level],
+                )
+                .is_ok()
+            {
+                act.insert(
+                    freq,
+                    OpenActivity {
+                        id: conn.last_insert_rowid(),
+                        last: now,
+                        level,
+                    },
+                );
+            }
+        }
+    }
+
+    /// The scanner left a channel after listening to it for `on_air_ms`.
+    pub fn on_held(&self, freq: u32, on_air_ms: u32) {
+        self.held_at(freq, on_air_ms, now_ms());
+    }
+
+    fn held_at(&self, freq: u32, on_air_ms: u32, now: i64) {
+        let conn = self.conn.lock().unwrap();
+        if let Some(a) = self.activity.lock().unwrap().get_mut(&freq) {
+            a.last = now;
+            let _ = conn.execute(
+                "UPDATE activity SET end_ms = ?1, on_air_ms = on_air_ms + ?2 WHERE id = ?3",
+                params![now, on_air_ms, a.id],
+            );
+        }
+    }
+
+    /// Signal identification of the channel the scanner is holding.
+    pub fn on_label(&self, freq: u32, label: &str) {
+        let conn = self.conn.lock().unwrap();
+        if let Some(a) = self.activity.lock().unwrap().get(&freq) {
+            let _ = conn.execute(
+                "UPDATE activity SET label = ?1 WHERE id = ?2",
+                params![label, a.id],
+            );
+        }
+    }
+
+    /// Per-frequency totals, most active first. Uses the time range and, as a
+    /// frequency search, the text of the filter.
+    pub fn summary(&self, f: &Filter) -> Result<Vec<FreqRow>, String> {
+        let now = now_ms();
+        let to = if f.to_ms > 0 { f.to_ms } else { i64::MAX };
+        let pat = format!("%{}%", f.text.trim());
+        let args = params![f.from_ms, to, pat];
+        let err = |e: rusqlite::Error| e.to_string();
+        const FREQ: &str = "printf('%.5f', freq_hz / 1e6) LIKE ?3";
+        let mut map: HashMap<u32, FreqRow> = HashMap::new();
+        let conn = self.conn.lock().unwrap();
+
+        let mut st = conn
+            .prepare(&format!(
+                "SELECT freq_hz, COUNT(*), SUM(on_air_ms), MIN(start_ms), MAX(end_ms), MAX(level_db)
+                 FROM activity WHERE end_ms >= ?1 AND start_ms <= ?2 AND {FREQ} GROUP BY freq_hz"
+            ))
+            .map_err(err)?;
+        let mut rows = st.query(args).map_err(err)?;
+        while let Some(r) = rows.next().map_err(err)? {
+            let row = FreqRow {
+                freq_hz: r.get(0).map_err(err)?,
+                count: r.get(1).map_err(err)?,
+                on_air_ms: r.get(2).map_err(err)?,
+                first_ms: r.get(3).map_err(err)?,
+                last_ms: r.get(4).map_err(err)?,
+                max_db: r.get(5).map_err(err)?,
+                ..Default::default()
+            };
+            map.insert(row.freq_hz, row);
+        }
+
+        let mut st = conn
+            .prepare(&format!(
+                "SELECT freq_hz, label FROM activity
+                 WHERE label <> '' AND end_ms >= ?1 AND start_ms <= ?2 AND {FREQ}
+                 GROUP BY freq_hz, label ORDER BY COUNT(*) DESC"
+            ))
+            .map_err(err)?;
+        let mut rows = st.query(args).map_err(err)?;
+        while let Some(r) = rows.next().map_err(err)? {
+            if let Some(row) = map.get_mut(&r.get(0).map_err(err)?) {
+                if row.label.is_empty() {
+                    row.label = r.get(1).map_err(err)?;
+                }
+            }
+        }
+
+        let mut st = conn
+            .prepare(&format!(
+                "SELECT freq_hz, COUNT(*), SUM(COALESCE(end_ms, ?4) - start_ms), MIN(start_ms),
+                        MAX(COALESCE(end_ms, ?4)), GROUP_CONCAT(DISTINCT protocol),
+                        GROUP_CONCAT(DISTINCT NULLIF(talkgroup, '')), MAX(encrypted)
+                 FROM calls WHERE COALESCE(end_ms, ?4) >= ?1 AND start_ms <= ?2 AND {FREQ}
+                 GROUP BY freq_hz"
+            ))
+            .map_err(err)?;
+        let mut rows = st.query(params![f.from_ms, to, pat, now]).map_err(err)?;
+        while let Some(r) = rows.next().map_err(err)? {
+            let freq: u32 = r.get(0).map_err(err)?;
+            let on_air: i64 = r.get(2).map_err(err)?;
+            let first: i64 = r.get(3).map_err(err)?;
+            let last: i64 = r.get(4).map_err(err)?;
+            let list = |i: usize| -> Result<String, String> {
+                Ok(r.get::<_, Option<String>>(i)
+                    .map_err(err)?
+                    .unwrap_or_default()
+                    .replace(',', ", "))
+            };
+            let row = map.entry(freq).or_insert_with(|| FreqRow {
+                freq_hz: freq,
+                first_ms: first,
+                last_ms: last,
+                ..Default::default()
+            });
+            row.calls = r.get(1).map_err(err)?;
+            row.on_air_ms = row.on_air_ms.max(on_air);
+            row.first_ms = row.first_ms.min(first);
+            row.last_ms = row.last_ms.max(last);
+            row.protocols = list(5)?;
+            row.talkgroups = list(6)?;
+            row.encrypted = r.get(7).map_err(err)?;
+        }
+
+        let mut out: Vec<FreqRow> = map.into_values().collect();
+        out.sort_by_key(|r| (std::cmp::Reverse(r.count.max(r.calls)), r.freq_hz));
+        Ok(out)
+    }
+
+    /// Writes the per-frequency summary as CSV.
+    pub fn export_summary_csv(&self, f: &Filter, path: &Path) -> Result<usize, String> {
+        let rows = self.summary(f)?;
+        let mut out = String::from(
+            "\u{feff}Frekans (MHz);Kaç defa;Çağrı;Tür;TG;Yayın süresi (sn);İlk;Son;En güçlü (dB);Şifreli\r\n",
+        );
+        for r in &rows {
+            let kind = if r.protocols.is_empty() {
+                &r.label
+            } else {
+                &r.protocols
+            };
+            out.push_str(&format!(
+                "{};{};{};{};{};{};{};{};{};{}\r\n",
+                text_cell(&format!("{:.5}", r.freq_hz as f64 / 1e6)),
+                r.count,
+                r.calls,
+                csv(kind),
+                csv(&r.talkgroups),
+                r.on_air_ms / 1000,
+                local_time(r.first_ms),
+                local_time(r.last_ms),
+                r.max_db.map(|d| format!("{d:.0}")).unwrap_or_default(),
+                if r.encrypted { "evet" } else { "" },
+            ));
+        }
+        std::fs::write(path, out).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        Ok(rows.len())
     }
 
     pub fn on_aprs(&self, p: &AprsPacket) {
@@ -575,6 +804,41 @@ mod tests {
             })
             .unwrap();
         assert!(p25.is_empty());
+    }
+
+    #[test]
+    fn summarises_activity_per_frequency() {
+        let log = CallLog::in_memory();
+        let fm = 433_500_000;
+        // Two sweeps 3 s apart see one transmission; an hour later there is another.
+        log.hits_at(&[(fm, 12.0), (446_006_250, 8.0)], 1_000_000);
+        log.held_at(fm, 2_000, 1_002_000);
+        log.on_label(fm, "Analog FM");
+        log.hits_at(&[(fm, 20.0)], 1_005_000);
+        log.held_at(fm, 1_000, 1_006_000);
+        log.hits_at(&[(fm, 15.0)], 4_600_000);
+        // A decoded call on a third channel, never seen by the scanner.
+        log.on_calls(&[call(1, "9", "3105", true)], 439_000_000);
+        log.close_all();
+
+        let rows = log.summary(&Filter::default()).unwrap();
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        let r = &rows[0];
+        assert_eq!((r.freq_hz, r.count, r.on_air_ms), (fm, 2, 3_000));
+        assert_eq!((r.first_ms, r.last_ms), (1_000_000, 4_600_000));
+        assert_eq!((r.max_db, r.label.as_str()), (Some(20.0), "Analog FM"));
+        let d = rows.iter().find(|r| r.freq_hz == 439_000_000).unwrap();
+        assert_eq!((d.count, d.calls), (0, 1));
+        assert_eq!((d.protocols.as_str(), d.talkgroups.as_str()), ("DMR", "9"));
+
+        let late = log
+            .summary(&Filter {
+                from_ms: 4_000_000,
+                text: "433.5".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!((late.len(), late[0].count), (1, 1));
     }
 
     #[test]

@@ -34,6 +34,10 @@ pub struct ScanConfig {
     /// noise-floor grid). Empty = scan the whole band.
     #[serde(default)]
     pub channels: Vec<u32>,
+    /// Leave a channel after this long even if it is still on air, so a signal that
+    /// never stops cannot hold the scan. 0 = stay until it goes quiet.
+    #[serde(default)]
+    pub max_hold_ms: u32,
 }
 
 fn yes() -> bool {
@@ -303,6 +307,7 @@ mod tests {
             skip_carriers: true,
             undecoded: Undecoded::Skip,
             channels: Vec::new(),
+            max_hold_ms: 0,
         }
     }
 

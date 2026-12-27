@@ -1,6 +1,6 @@
 //! Tauri commands exposed to the UI.
 
-use crate::calllog::{self, CallLog, CallRow, Filter};
+use crate::calllog::{self, CallLog, CallRow, Filter, FreqRow};
 use crate::decoder::ApiEvent;
 use crate::device::{self, DeviceInfo, RtlSdr};
 use crate::dsp::demod::Mode;
@@ -43,6 +43,57 @@ impl AppState {
             Some(e) if e.is_running() => e.send(cmd),
             _ => Err("receiver is not running".into()),
         }
+    }
+}
+
+/// Scanner activity on its way to the log. Written by its own thread, so a slow disk
+/// never stalls the receiver.
+enum Activity {
+    Scan(ScanEvent),
+    Label(String),
+}
+
+/// Runs until every sender is gone (the receiver stopped).
+fn activity_writer(log: Arc<CallLog>, rx: std::sync::mpsc::Receiver<Activity>) {
+    // Released by Windows when this thread ends.
+    keep_awake();
+    let mut held = None;
+    for a in rx {
+        match a {
+            Activity::Scan(ScanEvent::Hits { hits }) => {
+                let hits: Vec<_> = hits.iter().map(|h| (h.freq_hz, h.level_db)).collect();
+                log.on_hits(&hits);
+            }
+            Activity::Scan(ScanEvent::Held {
+                freq_hz,
+                duration_ms,
+            }) => log.on_held(freq_hz, duration_ms),
+            Activity::Scan(ScanEvent::Status { state, freq_hz }) => {
+                held = (state == "holding").then_some(freq_hz);
+            }
+            Activity::Label(l) => {
+                if let Some(f) = held {
+                    log.on_label(f, &l);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Keeps the computer (not the screen) from going to sleep while the calling thread
+/// lives, so an overnight scan keeps running.
+fn keep_awake() {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn SetThreadExecutionState(flags: u32) -> u32;
+        }
+        const ES_CONTINUOUS: u32 = 0x8000_0000;
+        const ES_SYSTEM_REQUIRED: u32 = 1;
+        // SAFETY: plain Win32 call with documented flags, no pointers.
+        unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) };
     }
 }
 
@@ -91,7 +142,14 @@ pub fn start(
     config.listen_hz = Some(listen.clone());
     let (aprs_log, aprs_app) = (log.clone(), app.clone());
     let ident_app = app.clone();
+    let (act_tx, act_rx) = std::sync::mpsc::channel();
+    let ident_tx = act_tx.clone();
+    let act_log = log.clone();
+    std::thread::spawn(move || activity_writer(act_log, act_rx));
     config.on_ident = Some(crate::ident::IdentSink(Arc::new(move |id| {
+        if id.family != "none" {
+            let _ = ident_tx.send(Activity::Label(id.label.clone()));
+        }
         let _ = ident_app.emit("signal-ident", id);
     })));
     config.on_aprs = Some(crate::aprs::AprsSink(Arc::new(move |p| {
@@ -128,6 +186,7 @@ pub fn start(
             };
         }),
         Box::new(move |ev: ScanEvent| {
+            let _ = act_tx.send(Activity::Scan(ev.clone()));
             let _ = scan_app.emit("scan-event", ev);
         }),
     )?;
@@ -162,19 +221,36 @@ pub fn log_query(state: State<'_, AppState>, filter: Filter) -> Result<Vec<CallR
     state.log()?.query(&filter)
 }
 
-/// Exports the filtered log to `logs/cagrilar-<unix>.csv`; returns the file path.
+/// Per-frequency totals of scanner activity and calls.
 #[tauri::command]
-pub fn log_export(state: State<'_, AppState>, filter: Filter) -> Result<String, String> {
+pub fn freq_summary(state: State<'_, AppState>, filter: Filter) -> Result<Vec<FreqRow>, String> {
+    state.log()?.summary(&filter)
+}
+
+/// Exports the call log (`logs/cagrilar-<unix>.csv`) or, with `summary`, the
+/// per-frequency totals (`logs/frekanslar-<unix>.csv`); returns the file path.
+#[tauri::command]
+pub fn log_export(
+    state: State<'_, AppState>,
+    filter: Filter,
+    summary: bool,
+) -> Result<String, String> {
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let dir = calllog::log_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let path = std::fs::canonicalize(&dir)
-        .unwrap_or(dir)
-        .join(format!("cagrilar-{ts}.csv"));
-    state.log()?.export_csv(&filter, &path)?;
+    let path = std::fs::canonicalize(&dir).unwrap_or(dir).join(format!(
+        "{}-{ts}.csv",
+        if summary { "frekanslar" } else { "cagrilar" }
+    ));
+    let log = state.log()?;
+    if summary {
+        log.export_summary_csv(&filter, &path)?;
+    } else {
+        log.export_csv(&filter, &path)?;
+    }
     Ok(path
         .display()
         .to_string()

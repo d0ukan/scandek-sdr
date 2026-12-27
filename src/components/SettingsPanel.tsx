@@ -60,6 +60,8 @@ interface Props {
   onScanThreshold: (db: number) => void;
   undecoded: Undecoded;
   onUndecoded: (u: Undecoded) => void;
+  maxHoldS: number;
+  onMaxHold: (s: number) => void;
   skipCarriers: boolean;
   onSkipCarriers: (v: boolean) => void;
   onOpenLogDir: () => void;
@@ -122,6 +124,16 @@ export function SettingsPanel(p: Props) {
                 <option value="lock">Kalıcı kilitle</option>
               </select>
               <small>Dijital modda 4 sn içinde çözülemezse</small>
+            </Row>
+            <Row label="En uzun dinleme">
+              <select value={p.maxHoldS} onChange={(e) => p.onMaxHold(Number(e.target.value))}>
+                <option value={30}>30 sn</option>
+                <option value={60}>1 dk</option>
+                <option value={180}>3 dk</option>
+                <option value={600}>10 dk</option>
+                <option value={0}>Sınırsız</option>
+              </select>
+              <small>Hiç susmayan yayında tarama takılmasın; süre dolunca bir süre atlanır</small>
             </Row>
             <Row label="Taşıyıcıları geç">
               <input type="checkbox" checked={p.skipCarriers} onChange={(e) => p.onSkipCarriers(e.target.checked)} />

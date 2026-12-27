@@ -103,6 +103,7 @@ export default function App() {
   const [lockouts, setLockoutsState] = usePersistent<number[]>("lockouts", []);
   const [scanThreshold, setScanThreshold] = usePersistent("scanThresholdDb", 10);
   const [undecoded, setUndecoded] = usePersistent<ipc.Undecoded>("scanUndecoded", "skip");
+  const [maxHoldS, setMaxHoldS] = usePersistent("scanMaxHoldS", 60);
   const [skipCarriers, setSkipCarriers] = usePersistent("scanSkipCarriers", true);
   const [protocols, setProtocolsState] = usePersistent<ipc.Protocol[]>("protocols", DEFAULT_PROTOCOLS);
   const [channels, setChannels] = usePersistent<Channel[]>("channels", []);
@@ -377,6 +378,7 @@ export default function App() {
         skipCarriers,
         undecoded,
         channels: bandId === MEMORY_BAND ? memoryFreqs : [],
+        maxHoldMs: maxHoldS * 1000,
       });
     } catch (e) {
       report(e);
@@ -633,6 +635,8 @@ export default function App() {
                   setFftSizeState(n);
                   whenRunning(() => ipc.setFftSize(n));
                 }}
+                maxHoldS={maxHoldS}
+                onMaxHold={setMaxHoldS}
                 undecoded={undecoded}
                 onUndecoded={setUndecoded}
                 skipCarriers={skipCarriers}

@@ -127,6 +127,8 @@ export interface ScanConfig {
   undecoded: Undecoded;
   /** Memory scan: only these frequencies. */
   channels?: number[];
+  /** Leave a channel after this long even if still on air; 0 = no limit. */
+  maxHoldMs: number;
 }
 
 export type Undecoded = "skip" | "session" | "lock";
@@ -135,7 +137,8 @@ export type ScanEvent =
   | { kind: "status"; state: "off" | "sweeping" | "holding"; freqHz: number }
   | { kind: "hits"; hits: { freqHz: number; levelDb: number }[] }
   | { kind: "sweep"; durationMs: number }
-  | { kind: "undecoded"; freqHz: number; locked: boolean };
+  | { kind: "undecoded"; freqHz: number; locked: boolean }
+  | { kind: "held"; freqHz: number; durationMs: number };
 
 export const startScan = (config: ScanConfig) => invoke<void>("start_scan", { config });
 export const stopScan = () => invoke<void>("stop_scan");
@@ -194,7 +197,26 @@ export interface LogFilter {
 }
 
 export const logQuery = (filter: LogFilter) => invoke<CallRow[]>("log_query", { filter });
-export const logExport = (filter: LogFilter) => invoke<string>("log_export", { filter });
+export const logExport = (filter: LogFilter, summary = false) => invoke<string>("log_export", { filter, summary });
+
+/** Everything heard on one frequency. */
+export interface FreqRow {
+  freqHz: number;
+  /** Times the scanner found it on air. */
+  count: number;
+  onAirMs: number;
+  firstMs: number;
+  lastMs: number;
+  maxDb: number | null;
+  /** Most frequent signal identification. */
+  label: string;
+  /** Decoded digital calls. */
+  calls: number;
+  protocols: string;
+  talkgroups: string;
+  encrypted: boolean;
+}
+export const freqSummary = (filter: LogFilter) => invoke<FreqRow[]>("freq_summary", { filter });
 export const openLogDir = () => invoke<void>("open_log_dir");
 export const openRecordingsDir = () => invoke<void>("open_recordings_dir");
 

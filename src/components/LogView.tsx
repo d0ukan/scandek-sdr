@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import * as ipc from "../lib/ipc";
-import type { CallRow } from "../lib/ipc";
+import type { CallRow, FreqRow } from "../lib/ipc";
 import { formatMHz } from "../lib/format";
 import { usePersistent } from "../lib/persist";
 import { protoName } from "./SidePanel";
@@ -21,6 +21,7 @@ const PROTOS = [
   { id: "DSTAR", label: "D-Star" },
   { id: "YSF", label: "YSF" },
   { id: "dPMR", label: "dPMR" },
+  { id: "M17", label: "M17" },
 ];
 
 function fromMs(r: RangeId): number {
@@ -37,6 +38,7 @@ function fromMs(r: RangeId): number {
 
 const dur = (ms: number) => {
   const s = Math.round(ms / 1000);
+  if (s >= 3600) return `${Math.floor(s / 3600)} sa ${Math.floor((s % 3600) / 60)} dk`;
   return s < 60 ? `${s} sn` : `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 };
 
@@ -52,12 +54,14 @@ interface Props {
   onTune: (hz: number) => void;
 }
 
-/** Searchable call history from the persistent log. */
+/** Persistent log: single calls, or totals per frequency (what an overnight scan found). */
 export function LogView({ onClose, onTune }: Props) {
   const [text, setText] = useState("");
   const [protocol, setProtocol] = useState("");
-  const [range, setRange] = useState<RangeId>("today");
+  const [range, setRange] = useState<RangeId>("24h");
   const [rows, setRows] = useState<CallRow[]>([]);
+  const [freqs, setFreqs] = useState<FreqRow[]>([]);
+  const [byFreq, setByFreq] = usePersistent("logByFreq", false);
   const [note, setNote] = useState("");
   const [group, setGroup] = usePersistent("logGroup", true);
 
@@ -66,9 +70,10 @@ export function LogView({ onClose, onTune }: Props) {
   useEffect(() => {
     let alive = true;
     const load = () =>
-      ipc
-        .logQuery(filter())
-        .then((r) => alive && setRows(r))
+      (byFreq
+        ? ipc.freqSummary(filter()).then((r) => alive && setFreqs(r))
+        : ipc.logQuery(filter()).then((r) => alive && setRows(r))
+      )
         .catch((e) => alive && setNote(String(e)));
     load();
     const t = setInterval(load, 2000);
@@ -77,11 +82,11 @@ export function LogView({ onClose, onTune }: Props) {
       clearInterval(t);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [text, protocol, range, group]);
+  }, [text, protocol, range, group, byFreq]);
 
   const exportCsv = async () => {
     try {
-      const path = await ipc.logExport({ ...filter(), limit: 10000 });
+      const path = await ipc.logExport({ ...filter(), limit: 10000 }, byFreq);
       setNote(`CSV kaydedildi: ${path}`);
     } catch (e) {
       setNote(String(e));
@@ -91,29 +96,44 @@ export function LogView({ onClose, onTune }: Props) {
   return (
     <div className="logview">
       <div className="log-bar">
-        <span className="log-title">Çağrı kaydı</span>
+        <div className="log-tabs">
+          <button className={byFreq ? "pchip" : "pchip on"} onClick={() => setByFreq(false)}>
+            Çağrılar
+          </button>
+          <button
+            className={byFreq ? "pchip on" : "pchip"}
+            onClick={() => setByFreq(true)}
+            title="Tarama boyunca hangi frekansta kaç defa yayın bulundu"
+          >
+            Frekans özeti
+          </button>
+        </div>
         <input
           className="log-search"
-          placeholder="Ara: TG, ID veya frekans"
+          placeholder={byFreq ? "Ara: frekans" : "Ara: TG, ID veya frekans"}
           value={text}
           onChange={(e) => setText(e.target.value)}
           autoFocus
         />
-        <select value={protocol} onChange={(e) => setProtocol(e.target.value)}>
-          {PROTOS.map((p) => (
-            <option key={p.id} value={p.id}>{p.label}</option>
-          ))}
-        </select>
+        {!byFreq && (
+          <select value={protocol} onChange={(e) => setProtocol(e.target.value)}>
+            {PROTOS.map((p) => (
+              <option key={p.id} value={p.id}>{p.label}</option>
+            ))}
+          </select>
+        )}
         <select value={range} onChange={(e) => setRange(e.target.value as RangeId)}>
           {RANGES.map((r) => (
             <option key={r.id} value={r.id}>{r.label}</option>
           ))}
         </select>
-        <label className="log-group" title="Aynı frekans, kişi ve erişim kodundaki art arda konuşmaları tek satırda topla">
-          <input type="checkbox" checked={group} onChange={(e) => setGroup(e.target.checked)} />
-          Birleştir
-        </label>
-        <span className="muted">{rows.length} satır</span>
+        {!byFreq && (
+          <label className="log-group" title="Aynı frekans, kişi ve erişim kodundaki art arda konuşmaları tek satırda topla">
+            <input type="checkbox" checked={group} onChange={(e) => setGroup(e.target.checked)} />
+            Birleştir
+          </label>
+        )}
+        <span className="muted">{byFreq ? `${freqs.length} frekans` : `${rows.length} satır`}</span>
         <span style={{ flex: 1 }} />
         <button className="btn" onClick={exportCsv} title="Filtrelenmiş kayıtları Excel'de açılabilir dosyaya yaz">
           CSV'ye aktar
@@ -128,6 +148,9 @@ export function LogView({ onClose, onTune }: Props) {
           {note}
         </div>
       )}
+      {byFreq ? (
+        <FreqTable rows={freqs} onTune={onTune} />
+      ) : (
       <div className="log-table-wrap">
         <table className="log-table">
           <thead>
@@ -170,6 +193,49 @@ export function LogView({ onClose, onTune }: Props) {
         </table>
         {rows.length === 0 && <p className="hint log-empty">Bu filtreyle kayıt yok. Dijital modda çözülen her çağrı burada saklanır.</p>}
       </div>
+      )}
+    </div>
+  );
+}
+
+/** Totals per frequency, most active first. */
+function FreqTable({ rows, onTune }: { rows: FreqRow[]; onTune: (hz: number) => void }) {
+  return (
+    <div className="log-table-wrap">
+      <table className="log-table">
+        <thead>
+          <tr>
+            <th>Frekans</th>
+            <th title="Taramanın bu frekansta kaç ayrı yayın bulduğu">Kaç defa</th>
+            <th title="Çözülen dijital çağrı sayısı">Çağrı</th>
+            <th>Tür</th>
+            <th>TG</th>
+            <th title="Tarayıcının dinlediği süre; yayının tamamı daha uzun olabilir">Dinlenen süre</th>
+            <th>İlk</th>
+            <th>Son</th>
+            <th>En güçlü</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((r) => (
+            <tr key={r.freqHz} onClick={() => onTune(r.freqHz)} title="Bu frekansa git">
+              <td className="mono">{formatMHz(r.freqHz, 5)}</td>
+              <td className="mono">{r.count || ""}</td>
+              <td className="mono">{r.calls || ""}</td>
+              <td className={r.protocols ? "proto" : "muted"}>
+                {r.protocols || r.label || "tanınmadı"}
+                {r.encrypted && <span className="enc" title="Şifreli çağrı görüldü"> 🔒</span>}
+              </td>
+              <td>{r.talkgroups}</td>
+              <td className="mono">{r.onAirMs >= 500 ? dur(r.onAirMs) : ""}</td>
+              <td className="mono">{when(r.firstMs)}</td>
+              <td className="mono">{when(r.lastMs)}</td>
+              <td className="mono">{r.maxDb === null ? "" : `+${r.maxDb.toFixed(0)} dB`}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {rows.length === 0 && <p className="hint log-empty">Bu aralıkta kayıt yok. Tarama çalışırken bulunan her yayın burada toplanır.</p>}
     </div>
   );
 }
