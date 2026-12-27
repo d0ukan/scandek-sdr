@@ -18,6 +18,35 @@ const LOW_RMS: f32 = 0.06;
 const DOWN_INTERVAL: Duration = Duration::from_millis(60);
 const UP_INTERVAL: Duration = Duration::from_millis(1500);
 
+/// Clipped fraction that means a manual gain is too high.
+const OVERLOAD_CLIP: f32 = 0.01;
+/// It has to last this many blocks (~2 s), so a radio keyed next to the antenna or a
+/// single burst does not count.
+const OVERLOAD_BLOCKS: u32 = 150;
+
+/// Watches a manual gain setting for a receiver that is overloaded all the time.
+#[derive(Default)]
+pub struct OverloadWatch {
+    blocks: u32,
+    reported: bool,
+}
+
+impl OverloadWatch {
+    /// Feeds one raw block; true once, when the overload has lasted long enough.
+    pub fn update(&mut self, raw: &[u8]) -> bool {
+        if self.reported {
+            return false;
+        }
+        if measure(raw).0 < OVERLOAD_CLIP {
+            self.blocks = 0;
+            return false;
+        }
+        self.blocks += 1;
+        self.reported = self.blocks >= OVERLOAD_BLOCKS;
+        self.reported
+    }
+}
+
 pub struct AutoGain {
     /// Supported gains, tenths of a dB, ascending.
     gains: Vec<i32>,
@@ -122,6 +151,19 @@ mod tests {
         (0..1000)
             .map(|i| (127.5 + if i % 2 == 0 { a } else { -a }).round() as u8)
             .collect()
+    }
+
+    #[test]
+    fn overload_is_reported_once_and_only_when_it_lasts() {
+        let clipped = vec![255u8; 1000];
+        let fine = vec![140u8; 1000];
+        let mut w = OverloadWatch::default();
+        for _ in 0..OVERLOAD_BLOCKS - 1 {
+            assert!(!w.update(&clipped));
+        }
+        assert!(!w.update(&fine));
+        let n = (0..1000).filter(|_| w.update(&clipped)).count();
+        assert_eq!(n, 1);
     }
 
     #[test]

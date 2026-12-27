@@ -5,7 +5,7 @@
 use crate::audio::AudioOut;
 use crate::decoder::{self, ApiEvent, Decoder, EventSink, Protocols};
 use crate::device::RtlSdr;
-use crate::dsp::agc::AutoGain;
+use crate::dsp::agc::{AutoGain, OverloadWatch};
 use crate::dsp::demod::{Demodulator, Mode};
 use crate::dsp::{self, spectrum::SpectrumAnalyzer, Complex32};
 use crate::scanner::{self, ScanConfig};
@@ -375,6 +375,8 @@ fn run(
     let mut center = dev.center_freq();
     let mut vfo_offset = cfg.vfo_offset_hz;
     let tuner_gains = dev.tuner_gains();
+    let mut overload = OverloadWatch::default();
+    let mut overload_band = 0;
     let mut auto_gain = if cfg.gain.is_none() {
         AutoGain::new(tuner_gains.clone(), AUTO_GAIN_START)
     } else {
@@ -537,6 +539,7 @@ fn run(
                         None => AutoGain::new(tuner_gains.clone(), gain_tenths),
                         Some(_) => None,
                     };
+                    overload = OverloadWatch::default();
                     gain_tenths = g
                         .or(auto_gain.as_ref().map(|a| a.gain()))
                         .unwrap_or(gain_tenths);
@@ -694,6 +697,17 @@ fn run(
             );
             reported_drops = dropped;
             last_drop_report = Instant::now();
+        }
+        // The right gain depends on the band, so a new band is judged afresh.
+        if center / 50_000_000 != overload_band {
+            overload_band = center / 50_000_000;
+            overload = OverloadWatch::default();
+        }
+        if auto_gain.is_none() && overload.update(&raw[..n]) {
+            on_error(
+                "Kazanç bu frekans için çok yüksek, alıcı doyuyor: Ayarlar → Cihaz → Kazanç → Otomatik seç".into(),
+                false,
+            );
         }
         if let Some(g) = auto_gain.as_mut().and_then(|a| a.update(&raw[..n])) {
             if dev.set_gain(Some(g)).is_ok() {

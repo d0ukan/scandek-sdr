@@ -227,7 +227,7 @@ function DeviceSection(p: Props) {
             <option key={g} value={g}>{(g / 10).toFixed(1)} dB</option>
           ))}
         </select>
-        {p.gains.length === 0 && <small>Başlatınca seçenekler gelir</small>}
+        <small>{p.gains.length === 0 ? "Başlatınca seçenekler gelir" : "Otomatik önerilir; VHF'te elle 20 dB üstü alıcıyı doyurabilir"}</small>
       </Row>
       <Row label="Frekans düzeltme">
         <input type="number" value={p.ppm} onChange={(e) => p.onPpm(Number(e.target.value) || 0)} />

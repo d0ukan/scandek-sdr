@@ -45,6 +45,7 @@ fn main() -> Result<(), String> {
     };
     let cfg = EngineConfig {
         on_voice,
+        gain: std::env::var("SCAN_GAIN").ok().and_then(|g| g.parse().ok()),
         center_hz: start,
         mode: Mode::Nfm,
         audio: false,
@@ -54,7 +55,13 @@ fn main() -> Result<(), String> {
     let engine = Engine::start(
         dev,
         cfg,
-        Box::new(|_| {}),
+        Box::new(|f| {
+            // Tuner gain once in a while (25 frames/s).
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 75 == 74 {
+                println!("        gain {:.1} dB", f.gain_tenths as f32 / 10.0);
+            }
+        }),
         Box::new(|e, fatal| eprintln!("{}: {e}", if fatal { "error" } else { "warning" })),
         std::sync::Arc::new(|_| {}),
         Box::new(move |ev| match ev {
