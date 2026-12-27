@@ -48,7 +48,7 @@ tools/
 ```
 
 - dsd-neo başka bir yerdeyse `SDR_PLAY_DSD` ortam değişkeniyle tam yolu verilebilir.
-- Uygulama açılır açılmaz taramaya başlasın istersen: `SDR_PLAY_SCAN=158-160:p25` (MHz aralığı ve protokoller).
+- Uygulama açılır açılmaz taramaya başlasın istersen: `SDR_PLAY_SCAN=158-160:p25:10` (MHz aralığı, protokoller, eşik dB).
 - Linux ve macOS'ta sistemdeki `librtlsdr` kullanılır.
 
 Çalıştırma:

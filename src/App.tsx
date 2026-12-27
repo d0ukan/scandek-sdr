@@ -567,6 +567,7 @@ export default function App() {
         const mid = Math.round(((s.startMhz + s.endMhz) / 2) * 1e6);
         changeMode("digital");
         if (list.length > 0) setProtocolsState(list);
+        if (s.thresholdDb !== null) setScanThreshold(s.thresholdDb);
         setCustomRange({ start: s.startMhz, end: s.endMhz });
         setBandId(CUSTOM_BAND);
         // Nobody is there to correct a gain left over from another band.

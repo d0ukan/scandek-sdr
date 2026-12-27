@@ -436,7 +436,7 @@ pub fn stop_recording(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 /// Scan to start by itself when the app opens: `SDR_PLAY_SCAN=158-160` (MHz)
-/// or `SDR_PLAY_SCAN=158-160:p25,fm`.
+/// or `SDR_PLAY_SCAN=158-160:p25,fm:10` (protocols, threshold in dB).
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StartupScan {
@@ -444,6 +444,8 @@ pub struct StartupScan {
     end_mhz: f64,
     /// Empty: keep the user's selection.
     protocols: Vec<String>,
+    /// None: keep the user's threshold.
+    threshold_db: Option<f32>,
 }
 
 #[tauri::command]
@@ -452,7 +454,13 @@ pub fn startup_scan() -> Option<StartupScan> {
 }
 
 fn parse_startup_scan(s: &str) -> Option<StartupScan> {
-    let (range, protocols) = s.split_once(':').unwrap_or((s, ""));
+    let mut parts = s.split(':');
+    let range = parts.next()?;
+    let protocols = parts.next().unwrap_or("");
+    let threshold_db = match parts.next() {
+        Some(t) => Some(t.trim().parse().ok()?),
+        None => None,
+    };
     let (start, end) = range.split_once('-')?;
     Some(StartupScan {
         start_mhz: start.trim().parse().ok()?,
@@ -462,6 +470,7 @@ fn parse_startup_scan(s: &str) -> Option<StartupScan> {
             .map(|p| p.trim().to_lowercase())
             .filter(|p| !p.is_empty())
             .collect(),
+        threshold_db,
     })
 }
 
@@ -475,7 +484,11 @@ mod tests {
         assert_eq!((s.start_mhz, s.end_mhz), (158.0, 160.5));
         assert_eq!(s.protocols, ["p25", "fm"]);
         assert!(parse_startup_scan("158-160").unwrap().protocols.is_empty());
+        assert_eq!(s.threshold_db, None);
+        let s = parse_startup_scan("158-160:p25:10").unwrap();
+        assert_eq!(s.threshold_db, Some(10.0));
         assert!(parse_startup_scan("158").is_none());
+        assert!(parse_startup_scan("158-160:p25:x").is_none());
     }
 }
 
