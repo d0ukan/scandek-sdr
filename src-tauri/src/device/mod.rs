@@ -216,7 +216,10 @@ impl Radio {
             Self::Rtl(d, _) => d.set_gain(Some(tenths)),
             Self::HackRf(d) => d.set_gain(tenths),
             #[cfg(test)]
-            Self::Fake(_) => Ok(()),
+            Self::Fake(f) => {
+                f.0.lock().unwrap().gain = tenths;
+                Ok(())
+            }
         }
     }
 
@@ -593,6 +596,7 @@ pub mod fake {
         pub refuse: usize,
         pub opened: usize,
         pub center: u32,
+        pub gain: i32,
         /// Every block; silence if empty.
         pub signal: Vec<u8>,
     }

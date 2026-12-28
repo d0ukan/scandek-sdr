@@ -478,6 +478,8 @@ fn run(
     let mut aprs_rx: Option<crate::aprs::Receiver> = None;
     let mut adsb_rx: Option<crate::adsb::Receiver> = None;
     let mut on_adsb = false;
+    // Gain set by hand, put aside while reading aircraft.
+    let mut hand_gain: Option<i32> = None;
     let mut ident = crate::ident::Analyzer::new(demod.if_rate(), 0.5);
     let mut ident_center = center;
     let mut ident_offset = vfo_offset;
@@ -681,6 +683,7 @@ fn run(
                     res
                 }
                 Command::SetGain(g) => {
+                    hand_gain = None;
                     auto_gain = match g {
                         None => AutoGain::new(tuner_gains.clone(), gain_tenths),
                         Some(_) => None,
@@ -928,12 +931,14 @@ fn run(
             if !on_adsb {
                 // The band is quiet between the short messages; no need to feel the way up.
                 on_adsb = true;
-                if auto_gain.is_some() {
-                    auto_gain = AutoGain::new(tuner_gains.clone(), ADSB_GAIN);
-                    let g = auto_gain.as_ref().map_or(gain_tenths, |a| a.gain());
-                    if dev.set_gain(g).is_ok() {
-                        gain_tenths = g;
-                    }
+                // A gain set by hand was meant for another band: too low, and nothing is read.
+                if auto_gain.is_none() {
+                    hand_gain = Some(gain_tenths);
+                }
+                auto_gain = AutoGain::new(tuner_gains.clone(), ADSB_GAIN);
+                let g = auto_gain.as_ref().map_or(gain_tenths, |a| a.gain());
+                if dev.set_gain(g).is_ok() {
+                    gain_tenths = g;
                 }
             }
             if let Some(s) = rx.process(&iq) {
@@ -941,6 +946,13 @@ fn run(
             }
         } else {
             on_adsb = false; // the aircraft are kept for a quick return
+            if let Some(g) = hand_gain.take() {
+                auto_gain = None;
+                overload = OverloadWatch::default();
+                if dev.set_gain(g).is_ok() {
+                    gain_tenths = g;
+                }
+            }
         }
         let dec_act = decoder.as_ref().map(|d| d.activity());
         if let Some(sc) = scan.as_mut() {
@@ -1378,6 +1390,7 @@ mod tests {
         let cfg = EngineConfig {
             audio: false,
             center_hz: crate::adsb::FREQ_HZ,
+            gain: Some(100), // left over from another band
             on_adsb: Some(crate::adsb::AdsbSink(Arc::new(move |x| {
                 s.lock().unwrap().push(x)
             }))),
@@ -1401,6 +1414,7 @@ mod tests {
         assert_eq!(first.aircraft.len(), 1, "{first:?}");
         assert_eq!(first.aircraft[0].icao, "40621D");
         assert_eq!(first.aircraft[0].altitude_ft, Some(38000));
+        assert_eq!(fake.0.lock().unwrap().gain, 200);
         engine
             .send(Command::SetTuning {
                 center_hz: 1_090_250_000,
@@ -1411,6 +1425,7 @@ mod tests {
         let n = seen.lock().unwrap().len();
         std::thread::sleep(Duration::from_millis(1300));
         assert_eq!(seen.lock().unwrap().len(), n);
+        assert_eq!(fake.0.lock().unwrap().gain, 100);
     }
 
     #[test]
